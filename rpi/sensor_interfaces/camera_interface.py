@@ -1,18 +1,21 @@
+from __future__ import annotations
+
 import math
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import cv2
 import cv2.aruco as aruco
 import numpy as np
+from contracts import GoalObservation, PointCloud, PointTag
 from picamera2 import Picamera2
 
 # --- DEFAULT PHYSICAL MOUNT GEOMETRY (UPDATE FOR ROBOT CHASSIS) ---
-DEFAULT_CAM_HEIGHT_M = 0.135
+DEFAULT_CAM_HEIGHT_M = 0.095
 DEFAULT_CAM_PITCH_RAD = math.radians(32.0)  # Positive = tilted downward
 DEFAULT_CAM_ROLL_RAD = 0.0
-DEFAULT_CAM_X_OFFSET_M = 0.0                # Forward offset from body center
+DEFAULT_CAM_X_OFFSET_M = 0.0  # Forward offset from body center
 
 # --- DEFAULT RED TAPE HSV & FLOOR SAMPLING ---
 DEFAULT_RED_LOW_1 = np.array([0, 155, 70], dtype=np.uint8)
@@ -27,26 +30,33 @@ MAX_LATERAL_M = 0.80
 
 # --- VALIDATED FULL-FOV 640x480 CALIBRATION ---
 MARKER_SIZE_M = 0.047
-K = np.array([
-    [499.663236,   0.0,        314.070857],
-    [  0.0,      498.822798,   244.132566],
-    [  0.0,        0.0,          1.0     ]
-], dtype=np.float64)
+K = np.array(
+    [[499.663236, 0.0, 314.070857], [0.0, 498.822798, 244.132566], [0.0, 0.0, 1.0]],
+    dtype=np.float64,
+)
 
-DIST = np.array([[
-    0.1867478758101437,
-    -0.4444158465621333,
-    0.0005280167587947522,
-    -0.0027565428945501617,
-    0.2692717993665857
-]], dtype=np.float64)
+DIST = np.array(
+    [
+        [
+            0.1867478758101437,
+            -0.4444158465621333,
+            0.0005280167587947522,
+            -0.0027565428945501617,
+            0.2692717993665857,
+        ]
+    ],
+    dtype=np.float64,
+)
 
-MARKER_PTS = np.array([
-    [-MARKER_SIZE_M / 2,  MARKER_SIZE_M / 2, 0.0],
-    [ MARKER_SIZE_M / 2,  MARKER_SIZE_M / 2, 0.0],
-    [ MARKER_SIZE_M / 2, -MARKER_SIZE_M / 2, 0.0],
-    [-MARKER_SIZE_M / 2, -MARKER_SIZE_M / 2, 0.0]
-], dtype=np.float32)
+MARKER_PTS = np.array(
+    [
+        [-MARKER_SIZE_M / 2, MARKER_SIZE_M / 2, 0.0],
+        [MARKER_SIZE_M / 2, MARKER_SIZE_M / 2, 0.0],
+        [MARKER_SIZE_M / 2, -MARKER_SIZE_M / 2, 0.0],
+        [-MARKER_SIZE_M / 2, -MARKER_SIZE_M / 2, 0.0],
+    ],
+    dtype=np.float32,
+)
 
 
 def _body_rotation(pitch_rad: float, roll_rad: float = 0.0) -> np.ndarray:
@@ -94,10 +104,10 @@ class CameraInterface:
     Non-blocking Task 4 Camera Interface submodule.
 
     Runs a background capture-and-process loop (5-10 Hz) that overwrites a single
-    latest-result object in RAM. Outputs follow the shared body-frame convention:
+    latest-result object in RAM. Outputs follow contracts.py:
       - Frame: +X forward, +Y left, +Z up (meters, radians, seconds)
-      - Goal: {"detected": bool, "x": float, "y": float, "yaw": float, "timestamp": float}
-      - Boundary: [(x, y, "BOUNDARY", timestamp), ...]
+      - Goal: GoalObservation(detected, x, y, marker_id, timestamp)
+      - Boundary: PointCloud with (N, 4) float64 [x, y, PointTag.BOUNDARY, t]
     """
 
     def __init__(
@@ -130,25 +140,20 @@ class CameraInterface:
         aruco_dict = aruco.getPredefinedDictionary(aruco.DICT_4X4_50)
         self._detector = aruco.ArucoDetector(aruco_dict, aruco.DetectorParameters())
 
-        # Thread-safe state (single overwritten latest-result object)
+        # Thread-safe state (immutable contract objects)
         self._lock = threading.Lock()
         self._imu_roll_rad = 0.0
         self._imu_pitch_rad = 0.0
-        self._latest_goal: Dict[str, object] = {
-            "detected": False,
-            "x": 0.0,
-            "y": 0.0,
-            "yaw": 0.0,
-            "timestamp": 0.0,
-        }
-        self._latest_boundary: List[Tuple[float, float, str, float]] = []
+        self._latest_goal: GoalObservation = GoalObservation.not_detected(0.0)
+        self._latest_boundary: PointCloud = PointCloud.empty(0.0)
 
         self._picam2: Optional[Picamera2] = None
         self._stop_event = threading.Event()
+        self._first_frame_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
-    def start(self) -> None:
-        """Initialize PiCamera2 and start the background processing thread."""
+    def start(self, timeout_s: float = 5.0) -> None:
+        """Initialize PiCamera2, start background loop, and wait for the first processed frame."""
         if self._thread is not None and self._thread.is_alive():
             return
         self._picam2 = Picamera2()
@@ -161,8 +166,13 @@ class CameraInterface:
         time.sleep(0.5)
 
         self._stop_event.clear()
+        self._first_frame_event.clear()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
+
+        if not self._first_frame_event.wait(timeout=timeout_s):
+            self.stop()
+            raise RuntimeError("CameraInterface timed out waiting for the first frame.")
 
     def stop(self) -> None:
         """Stop the background thread and release the camera cleanly."""
@@ -188,20 +198,20 @@ class CameraInterface:
             self._imu_roll_rad = float(roll_rad)
             self._imu_pitch_rad = float(pitch_rad)
 
-    def get_goal(self) -> Dict[str, object]:
-        """Non-blocking: return latest ArUco goal detection dict."""
+    def get_goal(self) -> GoalObservation:
+        """Non-blocking: return latest ArUco GoalObservation."""
         with self._lock:
-            return dict(self._latest_goal)
+            return self._latest_goal
 
-    def get_boundary_points(self) -> List[Tuple[float, float, str, float]]:
-        """Non-blocking: return latest list of (x, y, 'BOUNDARY', timestamp)."""
+    def get_boundary_points(self) -> PointCloud:
+        """Non-blocking: return latest boundary PointCloud."""
         with self._lock:
-            return list(self._latest_boundary)
+            return self._latest_boundary
 
-    def get_latest(self) -> Tuple[Dict[str, object], List[Tuple[float, float, str, float]]]:
-        """Non-blocking: return (goal_dict, boundary_points_list) atomically."""
+    def get_latest(self) -> Tuple[GoalObservation, PointCloud]:
+        """Non-blocking: return (GoalObservation, PointCloud) atomically."""
         with self._lock:
-            return dict(self._latest_goal), list(self._latest_boundary)
+            return self._latest_goal, self._latest_boundary
 
     def _get_tilt_rad(self) -> Tuple[float, float]:
         if self.imu_provider is not None:
@@ -210,36 +220,31 @@ class CameraInterface:
             with self._lock:
                 imu_roll = self._imu_roll_rad
                 imu_pitch = self._imu_pitch_rad
-        return self.cam_roll_rad + float(imu_roll), self.cam_pitch_rad + float(imu_pitch)
+        return self.cam_roll_rad + float(imu_roll), self.cam_pitch_rad + float(
+            imu_pitch
+        )
 
     def _detect_aruco(
         self, frame: np.ndarray, rot_mat: np.ndarray, ts: float
-    ) -> Dict[str, object]:
+    ) -> GoalObservation:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         corners, ids, _ = self._detector.detectMarkers(gray)
-        goal: Dict[str, object] = {
-            "detected": False,
-            "x": 0.0,
-            "y": 0.0,
-            "yaw": 0.0,
-            "timestamp": ts,
-        }
         if ids is None:
-            return goal
+            return GoalObservation.not_detected(ts)
 
         flat_ids = ids.flatten()
         idx = 0
         if self.target_marker_id is not None:
             matches = np.where(flat_ids == self.target_marker_id)[0]
             if len(matches) == 0:
-                return goal
+                return GoalObservation.not_detected(ts)
             idx = int(matches[0])
 
         ok, _, tvec = cv2.solvePnP(
             MARKER_PTS, corners[idx][0], K, DIST, flags=cv2.SOLVEPNP_IPPE_SQUARE
         )
         if not ok:
-            return goal
+            return GoalObservation.not_detected(ts)
 
         # OpenCV (+X right, +Y down, +Z fwd) -> Body (+X fwd, +Y left, +Z up)
         v_level = np.array(
@@ -249,17 +254,18 @@ class CameraInterface:
         rel_b = rot_mat @ v_level
         x_b = self.cam_x_offset_m + float(rel_b[0])
         y_b = float(rel_b[1])
-        yaw_rad = math.atan2(y_b, x_b)  # Bearing angle to goal (+left, -right)
 
-        goal["detected"] = True
-        goal["x"] = x_b
-        goal["y"] = y_b
-        goal["yaw"] = yaw_rad
-        return goal
+        return GoalObservation(
+            detected=True,
+            x=x_b,
+            y=y_b,
+            marker_id=int(flat_ids[idx]),
+            timestamp=ts,
+        )
 
     def _detect_boundary(
         self, frame: np.ndarray, rot_mat: np.ndarray, ts: float
-    ) -> List[Tuple[float, float, str, float]]:
+    ) -> PointCloud:
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
         m1 = cv2.inRange(hsv, self.red_low_1, self.red_high_1)
         m2 = cv2.inRange(hsv, self.red_low_2, self.red_high_2)
@@ -276,7 +282,7 @@ class CameraInterface:
                 uv_samples.extend(_sample_contour_uniform(cnt, CONTOUR_STEP_PX))
 
         if not uv_samples:
-            return []
+            return PointCloud.empty(ts)
 
         pts_arr = np.array(uv_samples, dtype=np.float32).reshape(-1, 1, 2)
         undist = cv2.undistortPoints(pts_arr, K, DIST).reshape(-1, 2)
@@ -293,7 +299,7 @@ class CameraInterface:
                 floor_xy.append((x_b, y_b))
 
         evenly_spaced = _downsample_floor_grid(floor_xy, FLOOR_GRID_RES_M)
-        return [(x_b, y_b, "BOUNDARY", ts) for x_b, y_b in evenly_spaced]
+        return PointCloud.from_xy(evenly_spaced, PointTag.BOUNDARY, ts)
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():
@@ -311,6 +317,7 @@ class CameraInterface:
             with self._lock:
                 self._latest_goal = goal
                 self._latest_boundary = boundary
+            self._first_frame_event.set()
 
             elapsed = time.monotonic() - t0
             sleep_s = self.period_s - elapsed

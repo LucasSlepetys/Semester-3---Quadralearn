@@ -12,7 +12,7 @@ try:
     from rpi.contracts import GoalObservation, PointCloud, PointTag
     from rpi.point_memory.obstacle_memory import ObstacleMemory, ObstacleMemoryConfig
     from rpi.rpi_pc_comm.rpi_wifi_sender import RPiWifiSender, SenderConfig
-    from rpi.search_algorithm.navigator import AutonomousNavigator, NavigationConfig
+    from rpi.search_algorithm import AutonomousNavigator, NavigationConfig
     from rpi.sensor_interfaces.camera_interface import CameraInterface
 except ImportError:
     from contracts import (  # pyright: ignore[reportMissingImports]
@@ -28,7 +28,7 @@ except ImportError:
         RPiWifiSender,
         SenderConfig,
     )
-    from search_algorithm.navigator import (  # pyright: ignore[reportMissingImports]
+    from search_algorithm import (  # pyright: ignore[reportMissingImports]
         AutonomousNavigator,
         NavigationConfig,
     )
@@ -118,7 +118,7 @@ def _camera_latest_to_contracts(
     goal_dict: Mapping[str, Any] | Any,
     raw_boundary: Sequence[tuple[float, float, str, float]] | None,
 ) -> tuple[GoalObservation, PointCloud | None]:
-    """Convert CameraInterface.get_latest() output to (GoalObservation, PointCloud | None)."""
+    """Convert CameraInterface.get_latest() to (GoalObservation, PointCloud | None)."""
     cam_goal_ts = _camera_timestamp(goal_dict)
     goal_obs = _goal_dict_to_observation(goal_dict, cam_goal_ts)
     camera_cloud = _boundary_to_point_cloud(raw_boundary, cam_goal_ts)
@@ -195,7 +195,7 @@ def run(
     period_s = 1.0 / float(hz)
     memory = ObstacleMemory(ObstacleMemoryConfig(odometry_shifting=False))
     navigator = AutonomousNavigator(
-        NavigationConfig(avoidance_phase=phase, memory_enabled=False)
+        NavigationConfig(avoidance_phase=phase, odometry_shifting=False)
     )
     sender = RPiWifiSender(SenderConfig(pc_ip=pc_ip, port=port))
     cam = CameraInterface(target_hz=hz)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, TypeGuard
+from typing import Any
 
 try:
     from ..contracts import GoalObservation, OdomPose
@@ -15,20 +15,7 @@ except ImportError:
 __all__ = ["GoalApproach", "GoalStatus"]
 
 
-def _wrap_to_pi(angle: float) -> float:
-    wrapped = (angle + math.pi) % (2.0 * math.pi) - math.pi
-    return math.pi if wrapped <= -math.pi else wrapped
-
-
-def _is_finite_number(value: Any) -> TypeGuard[int | float]:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
-
-
-@dataclass
+@dataclass(frozen=True)
 class GoalStatus:
     goal_active: bool
     goal_reached: bool
@@ -47,7 +34,7 @@ class GoalApproach:
         self._debounce_count: int = 0
         self._last_cam_t: float | None = None
         self._last_seen_t: float | None = None
-        self._prev_planar_pose: tuple[float, float, float, float] | None = None
+        self._prev_odom: OdomPose | None = None
 
     def reset(self) -> None:
         self._goal_active = False
@@ -58,61 +45,48 @@ class GoalApproach:
         self._debounce_count = 0
         self._last_cam_t = None
         self._last_seen_t = None
-        self._prev_planar_pose = None
+        self._prev_odom = None
 
     def _compute_planar_delta(
         self, odom_pose: OdomPose | None
     ) -> tuple[float, float, float]:
         if odom_pose is None:
             return (0.0, 0.0, 0.0)
-        raw_vals = (odom_pose.x, odom_pose.y, odom_pose.yaw, odom_pose.timestamp)
-        if not all(_is_finite_number(v) for v in raw_vals):
+        prev = self._prev_odom
+        if prev is None:
+            self._prev_odom = odom_pose
             return (0.0, 0.0, 0.0)
-        cx, cy, cyaw, ct = (
-            float(odom_pose.x),
-            float(odom_pose.y),
-            float(odom_pose.yaw),
-            float(odom_pose.timestamp),
-        )
-        if self._prev_planar_pose is None:
-            self._prev_planar_pose = (cx, cy, cyaw, ct)
-            return (0.0, 0.0, 0.0)
-        if ct <= self._prev_planar_pose[3]:
+        if odom_pose.timestamp <= prev.timestamp:
             return (0.0, 0.0, 0.0)
 
-        px, py, pyaw, _ = self._prev_planar_pose
-        dx_world = cx - px
-        dy_world = cy - py
-        cos_p = math.cos(pyaw)
-        sin_p = math.sin(pyaw)
+        dx_world = odom_pose.x - prev.x
+        dy_world = odom_pose.y - prev.y
+        cos_p = math.cos(prev.yaw)
+        sin_p = math.sin(prev.yaw)
         dx = cos_p * dx_world + sin_p * dy_world
         dy = -sin_p * dx_world + cos_p * dy_world
-        dyaw = _wrap_to_pi(cyaw - pyaw)
+        raw_dyaw = odom_pose.yaw - prev.yaw
+        dyaw = math.atan2(math.sin(raw_dyaw), math.cos(raw_dyaw))
 
-        self._prev_planar_pose = (cx, cy, cyaw, ct)
+        self._prev_odom = odom_pose
         return (dx, dy, dyaw)
 
     def _process_camera_frame(
         self, goal_observation: GoalObservation | None, t_now: float
     ) -> bool:
-        if goal_observation is None or not _is_finite_number(t_now):
+        if goal_observation is None or not math.isfinite(t_now):
             return False
 
-        raw_t = goal_observation.timestamp
-        if not _is_finite_number(raw_t):
-            return False
-
-        cam_t = float(raw_t)
+        cam_t = goal_observation.timestamp
         if self._last_cam_t is not None and cam_t <= self._last_cam_t:
             return False
 
         self._last_cam_t = cam_t
-        if bool(goal_observation.detected):
-            raw_x = goal_observation.x
-            raw_y = goal_observation.y
-            if not (_is_finite_number(raw_x) and _is_finite_number(raw_y)):
-                return False
-
+        if (
+            goal_observation.detected
+            and goal_observation.x is not None
+            and goal_observation.y is not None
+        ):
             self._debounce_count += 1
             raw_debounce = self._config.entry_debounce_frames
             required_frames = (
@@ -120,8 +94,8 @@ class GoalApproach:
             )
             if self._debounce_count >= required_frames:
                 self._goal_active = True
-                self._gx = float(raw_x)
-                self._gy = float(raw_y)
+                self._gx = goal_observation.x
+                self._gy = goal_observation.y
                 self._last_seen_t = float(t_now)
                 return True
             return False
@@ -200,15 +174,3 @@ class GoalApproach:
             ),
             distance_m=distance_m if self._goal_active else 0.0,
         )
-
-    def get_debug_state(self) -> dict[str, Any]:
-        return {
-            "goal_active": self._goal_active,
-            "goal_reached": self._goal_reached,
-            "in_blind_zone": self._in_blind_zone,
-            "gx": self._gx,
-            "gy": self._gy,
-            "debounce_count": self._debounce_count,
-            "last_cam_t": self._last_cam_t,
-            "last_seen_t": self._last_seen_t,
-        }

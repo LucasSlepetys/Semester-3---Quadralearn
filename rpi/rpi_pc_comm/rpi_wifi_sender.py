@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import socket
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -52,9 +53,9 @@ class RPiWifiSender:
     def send_point_cloud(
         self,
         snapshot: Any,
-        goal_detection: dict[str, Any] | None = None,
+        goal_detection: Mapping[str, Any] | None = None,
         nav_output: Any = None,
-        nav_debug: dict[str, Any] | None = None,
+        nav_debug: Mapping[str, Any] | None = None,
     ) -> bool:
         """Serialize and send a snapshot-like object over UDP.
 
@@ -103,7 +104,7 @@ class RPiWifiSender:
                 "xy": xy_list,
                 "tags": tags_list,
             }
-            if isinstance(goal_detection, dict):
+            if isinstance(goal_detection, Mapping):
                 payload["goal"] = {
                     "detected": bool(goal_detection.get("detected", False)),
                     "x": _sanitize_finite_float(goal_detection.get("x"), 4),
@@ -114,28 +115,19 @@ class RPiWifiSender:
                     ),
                 }
             if nav_output is not None or nav_debug is not None:
-                nav_debug_dict = nav_debug if isinstance(nav_debug, dict) else {}
-                raw_status = getattr(nav_output, "status", None)
-                raw_status_value = getattr(raw_status, "value", None)
-                debug_state = nav_debug_dict.get("state")
-                if isinstance(raw_status_value, str):
-                    state = raw_status_value
-                elif isinstance(raw_status, str):
-                    state = raw_status
-                elif isinstance(debug_state, str):
-                    state = debug_state
-                else:
-                    state = "UNKNOWN"
+                nav_debug_map = nav_debug if isinstance(nav_debug, Mapping) else {}
+                raw_state = nav_debug_map.get("state")
+                state = raw_state if isinstance(raw_state, str) else "UNKNOWN"
 
-                raw_phase = nav_debug_dict.get("motion_phase")
+                raw_phase = nav_debug_map.get("motion_phase")
                 motion_phase = raw_phase if isinstance(raw_phase, str) else "UNKNOWN"
 
                 raw_fwd = getattr(nav_output, "forward_m_s", None)
                 if raw_fwd is None:
-                    raw_fwd = nav_debug_dict.get("forward_m_s", 0.0)
+                    raw_fwd = nav_debug_map.get("forward_m_s", 0.0)
                 raw_turn = getattr(nav_output, "turn_rad_s", None)
                 if raw_turn is None:
-                    raw_turn = nav_debug_dict.get("turn_rad_s", 0.0)
+                    raw_turn = nav_debug_map.get("turn_rad_s", 0.0)
 
                 payload["nav"] = {
                     "state": state,
@@ -143,7 +135,7 @@ class RPiWifiSender:
                     "forward_m_s": _sanitize_finite_float(raw_fwd, 4),
                     "turn_rad_s": _sanitize_finite_float(raw_turn, 4),
                     "scan_time_remaining_s": _sanitize_finite_float(
-                        nav_debug_dict.get("scan_time_remaining_s", 0.0), 2
+                        nav_debug_map.get("scan_time_remaining_s", 0.0), 2
                     ),
                 }
             payload_bytes = json.dumps(

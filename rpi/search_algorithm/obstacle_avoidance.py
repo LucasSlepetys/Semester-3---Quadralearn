@@ -8,12 +8,11 @@ from typing import Any
 import numpy as np
 
 try:
-    from ..contracts import OdomPose, PointCloud, PointTag
+    from ..contracts import OdomPose, PointCloud
 except ImportError:
     from contracts import (  # pyright: ignore[reportMissingImports]
         OdomPose,
         PointCloud,
-        PointTag,
     )
 
 __all__ = [
@@ -25,12 +24,7 @@ __all__ = [
 ]
 
 
-def _wrap_to_pi(angle: float) -> float:
-    wrapped = (angle + math.pi) % (2.0 * math.pi) - math.pi
-    return math.pi if wrapped <= -math.pi else wrapped
-
-
-@dataclass
+@dataclass(frozen=True)
 class AvoidanceCommand:
     forward_m_s: float
     turn_rad_s: float
@@ -57,37 +51,39 @@ class BilliardSweepPolicy:
         self._psi_goal = None
 
     def get_target_yaw(self, current_yaw: float) -> float:
-        yaw = _wrap_to_pi(current_yaw)
+        yaw = math.atan2(math.sin(current_yaw), math.cos(current_yaw))
         if self._psi_goal is None:
             self._psi_goal = yaw
-        return _wrap_to_pi(self._psi_goal - yaw)
+        diff = self._psi_goal - yaw
+        return math.atan2(math.sin(diff), math.cos(diff))
 
     def _is_heading_tabu(self, candidate_yaw: float) -> bool:
         half = math.radians(self._config.tabu_half_angle_deg)
         return any(
-            abs(_wrap_to_pi(candidate_yaw - h)) <= half for h in self._tabu_headings
+            abs(math.atan2(math.sin(candidate_yaw - h), math.cos(candidate_yaw - h)))
+            <= half
+            for h in self._tabu_headings
         )
 
     def trigger_bounce(
         self, current_yaw: float, latched_sign: int | None
     ) -> tuple[int, float]:
-        yaw = _wrap_to_pi(current_yaw)
+        yaw = math.atan2(math.sin(current_yaw), math.cos(current_yaw))
         if self._config.tabu_history_size > 0:
-            self._tabu_headings.append(_wrap_to_pi(yaw + math.pi))
-            self._tabu_headings = self._tabu_headings[
-                -self._config.tabu_history_size :
-            ]
+            back = yaw + math.pi
+            self._tabu_headings.append(math.atan2(math.sin(back), math.cos(back)))
+            self._tabu_headings = self._tabu_headings[-self._config.tabu_history_size :]
 
         bounce_rad = math.radians(self._config.billiard_bounce_deg)
-        cand_left = _wrap_to_pi(yaw + bounce_rad)
-        cand_right = _wrap_to_pi(yaw - bounce_rad)
+        left_raw = yaw + bounce_rad
+        right_raw = yaw - bounce_rad
+        cand_left = math.atan2(math.sin(left_raw), math.cos(left_raw))
+        cand_right = math.atan2(math.sin(right_raw), math.cos(right_raw))
 
         if latched_sign is not None:
             sign = 1 if latched_sign > 0 else -1
             chosen = cand_left if sign > 0 else cand_right
-        elif self._is_heading_tabu(cand_left) and not self._is_heading_tabu(
-            cand_right
-        ):
+        elif self._is_heading_tabu(cand_left) and not self._is_heading_tabu(cand_right):
             chosen, sign = cand_right, -1
         else:
             chosen, sign = cand_left, 1
@@ -95,20 +91,12 @@ class BilliardSweepPolicy:
         self._psi_goal = chosen
         return sign, chosen
 
-    def get_debug_state(self) -> dict[str, Any]:
-        return {
-            "psi_goal": self._psi_goal,
-            "tabu_headings": list(self._tabu_headings),
-        }
-
 
 class _BaseAvoidance:
     def __init__(self, config: Any) -> None:
         self._config = config
 
-    def _clamp_command(
-        self, forward_m_s: float, turn_rad_s: float
-    ) -> AvoidanceCommand:
+    def _clamp_command(self, forward_m_s: float, turn_rad_s: float) -> AvoidanceCommand:
         fwd_raw = float(forward_m_s) if math.isfinite(forward_m_s) else 0.0
         turn_raw = float(turn_rad_s) if math.isfinite(turn_rad_s) else 0.0
         return AvoidanceCommand(
@@ -119,40 +107,14 @@ class _BaseAvoidance:
             ),
         )
 
-    def _has_frontal_hard_stop(self, point_cloud: PointCloud) -> bool:
-        if len(point_cloud) == 0:
-            return False
-        pts = point_cloud.points
-        x = pts[:, 0]
-        y = pts[:, 1]
-        tags = pts[:, 2]
-        r_safe = self._config.robot_half_width_m + self._config.safety_margin_m
-        r_hard_stop = self._config.front_edge_offset_m + self._config.hard_stop_m
-        mask = (
-            ((tags == float(PointTag.OBSTACLE)) | (tags == float(PointTag.BOUNDARY)))
-            & np.isfinite(x)
-            & np.isfinite(y)
-            & (x >= 0.0)
-            & (np.abs(y) <= r_safe)
-            & (np.hypot(x, y) <= r_hard_stop)
-        )
-        return bool(np.any(mask))
-
     def _min_frontal_distance(self, point_cloud: PointCloud) -> float:
         if len(point_cloud) == 0:
             return math.inf
-        pts = point_cloud.points
-        x = pts[:, 0]
-        y = pts[:, 1]
-        tags = pts[:, 2]
+        xy = point_cloud.xy
+        x = xy[:, 0]
+        y = xy[:, 1]
         r_safe = self._config.robot_half_width_m + self._config.safety_margin_m
-        mask = (
-            ((tags == float(PointTag.OBSTACLE)) | (tags == float(PointTag.BOUNDARY)))
-            & np.isfinite(x)
-            & np.isfinite(y)
-            & (x >= 0.0)
-            & (np.abs(y) <= r_safe)
-        )
+        mask = (x >= 0.0) & (np.abs(y) <= r_safe)
         if not np.any(mask):
             return math.inf
         return float(np.min(np.hypot(x[mask], y[mask])))
@@ -161,18 +123,12 @@ class _BaseAvoidance:
         left = math.inf
         right = math.inf
         if len(point_cloud) > 0:
-            pts = point_cloud.points
-            x = pts[:, 0]
-            y = pts[:, 1]
-            tags = pts[:, 2]
-            valid = (
-                ((tags == float(PointTag.OBSTACLE)) | (tags == float(PointTag.BOUNDARY)))
-                & np.isfinite(x)
-                & np.isfinite(y)
-                & (x >= 0.0)
-            )
-            left_mask = valid & (y > 0.0)
-            right_mask = valid & (y < 0.0)
+            xy = point_cloud.xy
+            x = xy[:, 0]
+            y = xy[:, 1]
+            front = x >= 0.0
+            left_mask = front & (y > 0.0)
+            right_mask = front & (y < 0.0)
             if np.any(left_mask):
                 left = float(np.min(np.hypot(x[left_mask], y[left_mask])))
             if np.any(right_mask):
@@ -211,9 +167,6 @@ class WalkStopTurnAvoidance(_BaseAvoidance):
         after_scan: bool = False,
     ) -> tuple[AvoidanceCommand, float | None] | None:
         del prev_heading
-        if self._has_frontal_hard_stop(point_cloud):
-            return None
-
         r_hard = self._config.front_edge_offset_m + self._config.hard_stop_m
         r_stop = self._config.front_edge_offset_m + self._config.phase1_stop_dist_m
         r_resume = self._config.front_edge_offset_m + self._config.phase1_resume_dist_m
@@ -241,7 +194,7 @@ class WalkStopTurnAvoidance(_BaseAvoidance):
         if target_yaw is None or not math.isfinite(target_yaw):
             turn_rad_s = 0.0
         else:
-            wrapped_yaw = _wrap_to_pi(target_yaw)
+            wrapped_yaw = math.atan2(math.sin(target_yaw), math.cos(target_yaw))
             align_tol_rad = math.radians(self._config.phase1_goal_align_tol_deg)
             turn_rad_s = self._config.phase1_kp_turn * wrapped_yaw
             if abs(wrapped_yaw) > align_tol_rad:
@@ -278,42 +231,26 @@ class WalkStopTurnAvoidance(_BaseAvoidance):
 
 
 class VfhAvoidance(_BaseAvoidance):
-    def __init__(self, config: Any) -> None:
-        raw_n: Any = config.num_sectors
-        if isinstance(raw_n, bool) or not isinstance(raw_n, int) or raw_n <= 0:
-            raise ValueError(f"num_sectors must be > 0, got {raw_n!r}")
-        super().__init__(config)
-
-    def _filter_range_gate(self, point_cloud: PointCloud) -> PointCloud:
+    def _filter_range_gate(self, point_cloud: PointCloud) -> np.ndarray:
         if len(point_cloud) == 0:
-            return PointCloud.empty(point_cloud.timestamp)
-        pts = point_cloud.points
-        x = pts[:, 0]
-        y = pts[:, 1]
-        tags = pts[:, 2]
+            return np.empty((0, 2), dtype=np.float64)
+        xy = point_cloud.xy
+        x = xy[:, 0]
+        y = xy[:, 1]
         r_max = self._config.front_edge_offset_m + self._config.range_gate_m
-        mask = (
-            ((tags == float(PointTag.OBSTACLE)) | (tags == float(PointTag.BOUNDARY)))
-            & np.isfinite(x)
-            & np.isfinite(y)
-            & (x >= 0.0)
-            & (np.hypot(x, y) <= r_max)
-        )
-        return PointCloud(points=pts[mask], timestamp=point_cloud.timestamp)
+        mask = (x >= 0.0) & (np.hypot(x, y) <= r_max)
+        return xy[mask]
 
-    def _build_blocked_sectors(self, range_gated: PointCloud) -> list[bool]:
+    def _build_blocked_sectors(self, range_gated_xy: np.ndarray) -> list[bool]:
         n = self._config.num_sectors
         half_pi = 0.5 * math.pi
         sector_w = math.pi / n
         r_safe = self._config.robot_half_width_m + self._config.safety_margin_m
 
         blocked = [False] * n
-        for row in range_gated.points:
+        for row in range_gated_xy:
             x = float(row[0])
             y = float(row[1])
-            tag = float(row[2])
-            if tag not in (float(PointTag.OBSTACLE), float(PointTag.BOUNDARY)):
-                continue
             d = math.hypot(x, y)
             phi = math.atan2(y, x)
             alpha = math.asin(min(1.0, r_safe / d)) if d > r_safe else half_pi
@@ -360,20 +297,30 @@ class VfhAvoidance(_BaseAvoidance):
         if not candidates:
             return None
 
-        wrapped_target = _wrap_to_pi(target_yaw)
+        wrapped_target = math.atan2(math.sin(target_yaw), math.cos(target_yaw))
         if abs(wrapped_target) <= fov_rad + 1e-9:
-            target_idx = min(
-                n - 1, max(0, int((wrapped_target + half_pi) / sector_w))
-            )
+            target_idx = min(n - 1, max(0, int((wrapped_target + half_pi) / sector_w)))
             if target_idx in free_sectors:
                 candidates.append(wrapped_target)
 
         return min(
             candidates,
             key=lambda th: (
-                self._config.w_target * abs(_wrap_to_pi(th - wrapped_target))
+                self._config.w_target
+                * abs(
+                    math.atan2(
+                        math.sin(th - wrapped_target),
+                        math.cos(th - wrapped_target),
+                    )
+                )
                 + (
-                    self._config.w_prev * abs(_wrap_to_pi(th - prev_heading))
+                    self._config.w_prev
+                    * abs(
+                        math.atan2(
+                            math.sin(th - prev_heading),
+                            math.cos(th - prev_heading),
+                        )
+                    )
                     if prev_heading is not None
                     else 0.0
                 )
@@ -382,7 +329,7 @@ class VfhAvoidance(_BaseAvoidance):
 
     def _compute_tapered_velocity(
         self,
-        range_gated: PointCloud,
+        range_gated_xy: np.ndarray,
         best_heading: float,
     ) -> AvoidanceCommand:
         r_safe = self._config.robot_half_width_m + self._config.safety_margin_m
@@ -390,17 +337,10 @@ class VfhAvoidance(_BaseAvoidance):
         r_max = self._config.front_edge_offset_m + self._config.range_gate_m
 
         d_front = math.inf
-        if len(range_gated) > 0:
-            pts = range_gated.points
-            x = pts[:, 0]
-            y = pts[:, 1]
-            tags = pts[:, 2]
-            mask = (
-                ((tags == float(PointTag.OBSTACLE)) | (tags == float(PointTag.BOUNDARY)))
-                & np.isfinite(x)
-                & np.isfinite(y)
-                & (np.abs(y) <= r_safe)
-            )
+        if len(range_gated_xy) > 0:
+            x = range_gated_xy[:, 0]
+            y = range_gated_xy[:, 1]
+            mask = np.abs(y) <= r_safe
             if np.any(mask):
                 d_front = float(np.min(np.hypot(x[mask], y[mask])))
         denom_d = r_max - r_hard_stop
@@ -429,11 +369,13 @@ class VfhAvoidance(_BaseAvoidance):
         after_scan: bool = False,
     ) -> tuple[AvoidanceCommand, float | None] | None:
         del after_scan
-        if self._has_frontal_hard_stop(point_cloud):
+        if self._min_frontal_distance(point_cloud) <= (
+            self._config.front_edge_offset_m + self._config.hard_stop_m
+        ):
             return None
 
-        range_gated = self._filter_range_gate(point_cloud)
-        blocked = self._build_blocked_sectors(range_gated)
+        range_gated_xy = self._filter_range_gate(point_cloud)
+        blocked = self._build_blocked_sectors(range_gated_xy)
         free_sectors = self._find_valid_free_sectors(blocked)
         if not free_sectors:
             return None
@@ -441,7 +383,7 @@ class VfhAvoidance(_BaseAvoidance):
         effective_target = (
             0.0
             if target_yaw is None or not math.isfinite(target_yaw)
-            else _wrap_to_pi(target_yaw)
+            else math.atan2(math.sin(target_yaw), math.cos(target_yaw))
         )
         best_heading = self._select_best_heading(
             free_sectors, effective_target, prev_heading
@@ -449,7 +391,7 @@ class VfhAvoidance(_BaseAvoidance):
         if best_heading is None:
             return None
 
-        cmd = self._compute_tapered_velocity(range_gated, best_heading)
+        cmd = self._compute_tapered_velocity(range_gated_xy, best_heading)
         return cmd, best_heading
 
     def plan_pivot(
@@ -476,7 +418,7 @@ class VfhAvoidance(_BaseAvoidance):
             if latched_sign is not None
             else self._choose_open_side_sign(point_cloud)
         )
-        if not self._config.memory_enabled:
+        if not self._config.odometry_shifting:
             return PivotPlan(
                 turn_sign=turn_sign,
                 target_angle_rad=math.radians(self._config.vfh_blind_pivot_step_deg),
