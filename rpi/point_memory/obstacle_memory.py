@@ -17,8 +17,6 @@ except ImportError:
 __all__ = [
     "ObstacleMemory",
     "ObstacleMemoryConfig",
-    "compute_planar_delta",
-    "transform_points_inverse",
 ]
 
 
@@ -53,49 +51,6 @@ class ObstacleMemoryConfig:
         ):
             raise ValueError(f"lidar_sweep_s must be finite and > 0, got {sweep!r}")
         self.lidar_sweep_s = float(sweep)
-
-
-# ============================================================================
-# 2D Geometry Helpers
-# ============================================================================
-
-
-def compute_planar_delta(
-    prev_pose: OdomPose, curr_pose: OdomPose
-) -> tuple[float, float, float]:
-    """Convert two cumulative poses into the robot's own motion step.
-
-    Returns (dx, dy, dtheta): forward [m], left [m] and CCW turn [rad, wrapped
-    to (-pi, pi]] expressed in the body frame of ``prev_pose``.
-    """
-    dx_world = curr_pose.x - prev_pose.x
-    dy_world = curr_pose.y - prev_pose.y
-    cos_yaw = math.cos(prev_pose.yaw)
-    sin_yaw = math.sin(prev_pose.yaw)
-
-    dx = cos_yaw * dx_world + sin_yaw * dy_world
-    dy = -sin_yaw * dx_world + cos_yaw * dy_world
-
-    dyaw = curr_pose.yaw - prev_pose.yaw
-    dtheta = math.atan2(math.sin(dyaw), math.cos(dyaw))
-    return dx, dy, dtheta
-
-
-def transform_points_inverse(
-    xy: np.ndarray, dx: float, dy: float, dtheta: float
-) -> np.ndarray:
-    """Move stored body-frame points opposite to a robot motion step.
-
-    xy: (N, 2) points [m] in the old body frame. Shifts by (-dx, -dy), then
-    rotates by R(-dtheta). Returns a new (N, 2) array in the new body frame.
-    """
-    x_shifted = xy[:, 0] - dx
-    y_shifted = xy[:, 1] - dy
-    cos_t = math.cos(dtheta)
-    sin_t = math.sin(dtheta)
-    x_new = cos_t * x_shifted + sin_t * y_shifted
-    y_new = -sin_t * x_shifted + cos_t * y_shifted
-    return np.column_stack((x_new, y_new))
 
 
 # ============================================================================
@@ -198,9 +153,47 @@ class ObstacleMemory:
         if prev_pose is None:
             return
 
-        dx, dy, dtheta = compute_planar_delta(prev_pose, odom_pose)
-        self._obs_xy = transform_points_inverse(self._obs_xy, dx, dy, dtheta)
-        self._bnd_xy = transform_points_inverse(self._bnd_xy, dx, dy, dtheta)
+        dx, dy, dtheta = self._compute_planar_delta(prev_pose, odom_pose)
+        self._obs_xy = self._transform_points_inverse(self._obs_xy, dx, dy, dtheta)
+        self._bnd_xy = self._transform_points_inverse(self._bnd_xy, dx, dy, dtheta)
+
+    @staticmethod
+    def _compute_planar_delta(
+        prev_pose: OdomPose, curr_pose: OdomPose
+    ) -> tuple[float, float, float]:
+        """Convert two cumulative poses into the robot's own motion step.
+
+        Returns (dx, dy, dtheta): forward [m], left [m] and CCW turn [rad, wrapped
+        to (-pi, pi]] expressed in the body frame of ``prev_pose``.
+        """
+        dx_world = curr_pose.x - prev_pose.x
+        dy_world = curr_pose.y - prev_pose.y
+        cos_yaw = math.cos(prev_pose.yaw)
+        sin_yaw = math.sin(prev_pose.yaw)
+
+        dx = cos_yaw * dx_world + sin_yaw * dy_world
+        dy = -sin_yaw * dx_world + cos_yaw * dy_world
+
+        dyaw = curr_pose.yaw - prev_pose.yaw
+        dtheta = math.atan2(math.sin(dyaw), math.cos(dyaw))
+        return dx, dy, dtheta
+
+    @staticmethod
+    def _transform_points_inverse(
+        xy: np.ndarray, dx: float, dy: float, dtheta: float
+    ) -> np.ndarray:
+        """Move stored body-frame points opposite to a robot motion step.
+
+        xy: (N, 2) points [m] in the old body frame. Shifts by (-dx, -dy), then
+        rotates by R(-dtheta). Returns a new (N, 2) array in the new body frame.
+        """
+        x_shifted = xy[:, 0] - dx
+        y_shifted = xy[:, 1] - dy
+        cos_t = math.cos(dtheta)
+        sin_t = math.sin(dtheta)
+        x_new = cos_t * x_shifted + sin_t * y_shifted
+        y_new = -sin_t * x_shifted + cos_t * y_shifted
+        return np.column_stack((x_new, y_new))
 
     def _expire_points(self, t_now: float) -> None:
         """Drop stored points that are too old or beyond memory_max_range_m.
@@ -231,13 +224,13 @@ class ObstacleMemory:
         new_xy: np.ndarray,
         new_t: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Range-gate incoming points and merge them into one buffer.
+        """Adds the incoming points to the list with existing ones.
 
         Incoming points beyond memory_max_range_m are discarded.
         Each surviving point is compared (squared distance) against the existing
         points and the points already accepted from the same batch. If the
-        closest one is within r_merge_m its (x, y) and t are overwritten with
-        the fresh hit; otherwise the point is appended.
+        closest one is within r_merge_m its, (x, y) and t are overwritten with
+        the newer hit; otherwise the point is appended.
         """
         if len(new_t) == 0:
             return buf_xy, buf_t
