@@ -3,13 +3,21 @@ from __future__ import annotations
 import math
 import threading
 import time
-from typing import Callable, List, Optional, Tuple
+from collections.abc import Callable
 
 import cv2
-import cv2.aruco as aruco
 import numpy as np
-from contracts import GoalObservation, PointCloud, PointTag
+from cv2 import aruco
 from picamera2 import Picamera2
+
+try:
+    from ..contracts import GoalObservation, PointCloud, PointTag
+except ImportError:
+    from contracts import (  # pyright: ignore[reportMissingImports]
+        GoalObservation,
+        PointCloud,
+        PointTag,
+    )
 
 # --- DEFAULT PHYSICAL MOUNT GEOMETRY (UPDATE FOR ROBOT CHASSIS) ---
 DEFAULT_CAM_HEIGHT_M = 0.095
@@ -68,7 +76,7 @@ def _body_rotation(pitch_rad: float, roll_rad: float = 0.0) -> np.ndarray:
     return rx @ ry
 
 
-def _sample_contour_uniform(cnt: np.ndarray, step_px: int) -> List[Tuple[int, int]]:
+def _sample_contour_uniform(cnt: np.ndarray, step_px: int) -> list[tuple[int, int]]:
     pts = cnt.reshape(-1, 2).astype(np.float64)
     if len(pts) < 2:
         return []
@@ -86,13 +94,13 @@ def _sample_contour_uniform(cnt: np.ndarray, step_px: int) -> List[Tuple[int, in
 
 
 def _downsample_floor_grid(
-    pts_xy: List[Tuple[float, float]], grid_res_m: float
-) -> List[Tuple[float, float]]:
+    pts_xy: list[tuple[float, float]], grid_res_m: float
+) -> list[tuple[float, float]]:
     """Keep at most one point per grid_res_m x grid_res_m floor cell."""
     seen = set()
-    out: List[Tuple[float, float]] = []
+    out: list[tuple[float, float]] = []
     for x_b, y_b in pts_xy:
-        cell = (int(round(x_b / grid_res_m)), int(round(y_b / grid_res_m)))
+        cell = (round(x_b / grid_res_m), (round(y_b / grid_res_m)))
         if cell not in seen:
             seen.add(cell)
             out.append((x_b, y_b))
@@ -116,9 +124,9 @@ class CameraInterface:
         cam_pitch_rad: float = DEFAULT_CAM_PITCH_RAD,
         cam_roll_rad: float = DEFAULT_CAM_ROLL_RAD,
         cam_x_offset_m: float = DEFAULT_CAM_X_OFFSET_M,
-        target_marker_id: Optional[int] = None,
+        target_marker_id: int | None = None,
         target_hz: float = 8.0,
-        imu_provider: Optional[Callable[[], Tuple[float, float]]] = None,
+        imu_provider: Callable[[], tuple[float, float]] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.cam_height_m = float(cam_height_m)
@@ -147,10 +155,10 @@ class CameraInterface:
         self._latest_goal: GoalObservation = GoalObservation.not_detected(0.0)
         self._latest_boundary: PointCloud = PointCloud.empty(0.0)
 
-        self._picam2: Optional[Picamera2] = None
+        self._picam2: Picamera2 | None = None
         self._stop_event = threading.Event()
         self._first_frame_event = threading.Event()
-        self._thread: Optional[threading.Thread] = None
+        self._thread: threading.Thread | None = None
 
     def start(self, timeout_s: float = 5.0) -> None:
         """Initialize PiCamera2, start background loop, and wait for the first processed frame."""
@@ -208,12 +216,12 @@ class CameraInterface:
         with self._lock:
             return self._latest_boundary
 
-    def get_latest(self) -> Tuple[GoalObservation, PointCloud]:
+    def get_latest(self) -> tuple[GoalObservation, PointCloud]:
         """Non-blocking: return (GoalObservation, PointCloud) atomically."""
         with self._lock:
             return self._latest_goal, self._latest_boundary
 
-    def _get_tilt_rad(self) -> Tuple[float, float]:
+    def _get_tilt_rad(self) -> tuple[float, float]:
         if self.imu_provider is not None:
             imu_roll, imu_pitch = self.imu_provider()
         else:
@@ -276,7 +284,7 @@ class CameraInterface:
         contours, _ = cv2.findContours(
             raw_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE
         )
-        uv_samples: List[Tuple[int, int]] = []
+        uv_samples: list[tuple[int, int]] = []
         for cnt in contours:
             if cv2.contourArea(cnt) >= MIN_CONTOUR_AREA:
                 uv_samples.extend(_sample_contour_uniform(cnt, CONTOUR_STEP_PX))
@@ -287,7 +295,7 @@ class CameraInterface:
         pts_arr = np.array(uv_samples, dtype=np.float32).reshape(-1, 1, 2)
         undist = cv2.undistortPoints(pts_arr, K, DIST).reshape(-1, 2)
 
-        floor_xy: List[Tuple[float, float]] = []
+        floor_xy: list[tuple[float, float]] = []
         for xn, yn in undist:
             ray = rot_mat @ np.array([1.0, -float(xn), -float(yn)], dtype=np.float64)
             if ray[2] >= -0.05:

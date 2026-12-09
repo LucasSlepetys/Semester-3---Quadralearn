@@ -1,3 +1,11 @@
+"""
+Default: port 5005, max_range 0.8 m
+python -m pc.pc_main
+
+Custom: port, ip, plot range (1.2 m)
+python -m pc.pc_main --port <PORT> --bind-ip <IP> --max-range 1.2
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -11,7 +19,7 @@ from .visualize_point_cloud import PointCloudVisualizer, VisualizerConfig
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse command-line arguments for the PC point-cloud visualizer."""
     parser = argparse.ArgumentParser(
-        description="Receive ObstacleMemory snapshots over UDP and plot them live."
+        description="Receive TelemetryPacket snapshots over UDP and plot them live."
     )
     parser.add_argument(
         "--port",
@@ -35,8 +43,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     args.bind_ip = args.bind_ip.strip()
     if not args.bind_ip:
         parser.error("--bind-ip must be non-empty")
-    if not (0 <= args.port <= 65535):
-        parser.error("--port must be in [0, 65535]")
+    if not (1 <= args.port <= 65535):
+        parser.error("--port must be between 1 and 65535")
     if not math.isfinite(args.max_range) or args.max_range <= 0.0:
         parser.error("--max-range must be finite and > 0")
     return args
@@ -48,20 +56,7 @@ def run(
     bind_ip: str = "0.0.0.0",
 ) -> None:
     """Run the UDP receiver and Matplotlib visualizer loop until closed."""
-    if isinstance(port, bool) or not isinstance(port, int) or not (0 <= port <= 65535):
-        raise ValueError(f"port must be an int in [0, 65535], got {port!r}")
-    if (
-        isinstance(max_range, bool)
-        or not isinstance(max_range, (int, float))
-        or not math.isfinite(float(max_range))
-        or float(max_range) <= 0.0
-    ):
-        raise ValueError(f"max_range must be finite and > 0, got {max_range!r}")
-    if not isinstance(bind_ip, str) or not bind_ip.strip():
-        raise ValueError(f"bind_ip must be a non-empty string, got {bind_ip!r}")
-    bind_ip = bind_ip.strip()
-
-    receiver = PCWifiReceiver(ReceiverConfig(bind_ip=bind_ip, port=port))
+    receiver = PCWifiReceiver(ReceiverConfig(bind_ip=bind_ip.strip(), port=port))
     visualizer = PointCloudVisualizer(VisualizerConfig(max_range_m=float(max_range)))
 
     try:
@@ -69,13 +64,7 @@ def run(
         visualizer.start_visualization()
 
         while visualizer.is_open():
-
-            point_cloud = receiver.receive_point_cloud()
-            if point_cloud is not None:
-                visualizer.update_graph(point_cloud)
-            else:
-                visualizer.pump_events()
-
+            visualizer.update_graph(receiver.receive())
     except KeyboardInterrupt:
         pass
     finally:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from enum import IntEnum
+from enum import Enum, IntEnum
 from typing import Any
 
 import numpy as np
@@ -11,9 +11,11 @@ __all__ = [
     "GoalObservation",
     "ImuReading",
     "MotionCommand",
+    "NavState",
     "OdomPose",
     "PointCloud",
     "PointTag",
+    "TelemetryPacket",
 ]
 
 
@@ -239,3 +241,19 @@ class MotionCommand:
         if not isinstance(self.source, str) or not self.source.strip():
             raise ValueError(f"source must be a non-empty string, got {self.source!r}")
         object.__setattr__(self, "source", self.source.strip())
+
+
+class NavState(Enum):
+    INACTIVE = "INACTIVE"
+    SEARCH = "SEARCH"
+    APPROACH = "APPROACH"
+    GOAL_REACHED = "GOAL_REACHED"
+    FAULT_STOP = "FAULT_STOP"
+
+
+@dataclass(frozen=True)
+class TelemetryPacket:
+    point_cloud: PointCloud
+    motion_command: MotionCommand | None = None
+    nav_state: NavState | None = None
+    goal: GoalObservation | None = None

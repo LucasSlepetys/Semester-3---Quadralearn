@@ -7,7 +7,13 @@ from enum import Enum
 from typing import Any
 
 try:
-    from ..contracts import GoalObservation, MotionCommand, OdomPose, PointCloud
+    from ..contracts import (
+        GoalObservation,
+        MotionCommand,
+        NavState,
+        OdomPose,
+        PointCloud,
+    )
 except ImportError:
     from contracts import (  # pyright: ignore[reportMissingImports]
         GoalObservation,
@@ -37,14 +43,6 @@ except ImportError:
     )
 
 __all__ = ["AutonomousNavigator", "NavState", "NavigationConfig"]
-
-
-class NavState(Enum):
-    INACTIVE = "INACTIVE"
-    SEARCH = "SEARCH"
-    APPROACH = "APPROACH"
-    GOAL_REACHED = "GOAL_REACHED"
-    FAULT_STOP = "FAULT_STOP"
 
 
 class _MotionPhase(Enum):

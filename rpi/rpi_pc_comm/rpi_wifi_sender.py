@@ -1,42 +1,30 @@
 from __future__ import annotations
 
 import json
-import math
 import socket
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
+try:
+    from ..contracts import TelemetryPacket
+except ImportError:
+    from contracts import TelemetryPacket  # pyright: ignore[reportMissingImports]
 
-def _sanitize_finite_float(value: Any, decimals: int | None = None) -> float:
-    """Return a finite Python float, falling back to 0.0 for invalid inputs."""
-    if isinstance(value, (bool, np.bool_)):
-        return 0.0
-    try:
-        num = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return 0.0
-    if not math.isfinite(num):
-        return 0.0
-    if decimals is not None:
-        num = round(num, decimals)
-    if num == 0.0:
-        return 0.0
-    return num
+__all__ = ["RPiWifiSender", "SenderConfig"]
 
 
 @dataclass
 class SenderConfig:
-    """Configuration for the RPi UDP point-cloud sender."""
+    """Configuration for the RPi UDP telemetry sender."""
 
     pc_ip: str
     port: int = 5005
 
 
 class RPiWifiSender:
-    """Streams MemorySnapshot-like point clouds to a PC over non-blocking UDP."""
+    """Streams TelemetryPacket payloads to a PC over non-blocking UDP."""
 
     def __init__(self, config: SenderConfig) -> None:
         self.config = config
@@ -50,94 +38,50 @@ class RPiWifiSender:
         sock.setblocking(False)
         self._sock = sock
 
-    def send_point_cloud(
-        self,
-        snapshot: Any,
-        goal_detection: Mapping[str, Any] | None = None,
-        nav_output: Any = None,
-        nav_debug: Mapping[str, Any] | None = None,
-    ) -> bool:
-        """Serialize and send a snapshot-like object over UDP.
+    def send(self, packet: TelemetryPacket) -> bool:
+        """Serialize and send a TelemetryPacket over UDP.
 
-        Returns True when ``sendto`` succeeds, False if not connected, invalid,
-        or if sending fails with ``OSError``.
+        Returns True when ``sendto`` succeeds, or False if not connected or sending fails.
         """
-        if self._sock is None or snapshot is None:
+        if self._sock is None or packet is None:
             return False
+
+        pc = packet.point_cloud
+        cmd = packet.motion_command
+        nav_state = packet.nav_state
+        goal = packet.goal
 
         try:
-            raw_ts = snapshot.timestamp
-            raw_xy = snapshot.xy
-            raw_tags = snapshot.tags
-        except AttributeError:
-            return False
-
-        if isinstance(raw_ts, bool):
-            return False
-        try:
-            ts = float(raw_ts)
-        except (TypeError, ValueError):
-            return False
-        if not math.isfinite(ts):
-            ts = 0.0
-
-        try:
-            xy = np.asarray(raw_xy, dtype=np.float64)
-            if xy.size == 0:
-                xy = np.empty((0, 2), dtype=np.float64)
-            elif xy.ndim != 2 or xy.shape[1] != 2:
-                return False
-
-            tags = np.asarray(raw_tags, dtype=np.int64).reshape(-1)
-            if len(tags) != xy.shape[0]:
-                return False
-
-            if xy.shape[0] > 0:
-                finite_mask = np.isfinite(xy).all(axis=1)
-                xy = xy[finite_mask]
-                tags = tags[finite_mask]
-
-            xy_list = np.round(xy, 4).tolist()
-            tags_list = [int(tag) for tag in tags.tolist()]
             payload: dict[str, Any] = {
-                "timestamp": ts,
-                "xy": xy_list,
-                "tags": tags_list,
+                "point_cloud": {
+                    "timestamp": pc.timestamp,
+                    "xy": np.round(pc.xy, 4).tolist(),
+                    "tags": pc.tags.astype(int).tolist(),
+                },
+                "motion_command": (
+                    {
+                        "forward_m_s": round(cmd.forward_m_s, 4),
+                        "turn_rad_s": round(cmd.turn_rad_s, 4),
+                        "timestamp": cmd.timestamp,
+                        "source": cmd.source,
+                    }
+                    if cmd is not None
+                    else None
+                ),
+                "nav_state": nav_state.value if nav_state is not None else None,
+                "goal": (
+                    {
+                        "detected": goal.detected,
+                        "x": round(goal.x, 4) if goal.x is not None else None,
+                        "y": round(goal.y, 4) if goal.y is not None else None,
+                        "marker_id": goal.marker_id,
+                        "timestamp": goal.timestamp,
+                    }
+                    if goal is not None
+                    else None
+                ),
             }
-            if isinstance(goal_detection, Mapping):
-                payload["goal"] = {
-                    "detected": bool(goal_detection.get("detected", False)),
-                    "x": _sanitize_finite_float(goal_detection.get("x"), 4),
-                    "y": _sanitize_finite_float(goal_detection.get("y"), 4),
-                    "yaw": _sanitize_finite_float(goal_detection.get("yaw"), 4),
-                    "timestamp": _sanitize_finite_float(
-                        goal_detection.get("timestamp")
-                    ),
-                }
-            if nav_output is not None or nav_debug is not None:
-                nav_debug_map = nav_debug if isinstance(nav_debug, Mapping) else {}
-                raw_state = nav_debug_map.get("state")
-                state = raw_state if isinstance(raw_state, str) else "UNKNOWN"
 
-                raw_phase = nav_debug_map.get("motion_phase")
-                motion_phase = raw_phase if isinstance(raw_phase, str) else "UNKNOWN"
-
-                raw_fwd = getattr(nav_output, "forward_m_s", None)
-                if raw_fwd is None:
-                    raw_fwd = nav_debug_map.get("forward_m_s", 0.0)
-                raw_turn = getattr(nav_output, "turn_rad_s", None)
-                if raw_turn is None:
-                    raw_turn = nav_debug_map.get("turn_rad_s", 0.0)
-
-                payload["nav"] = {
-                    "state": state,
-                    "motion_phase": motion_phase,
-                    "forward_m_s": _sanitize_finite_float(raw_fwd, 4),
-                    "turn_rad_s": _sanitize_finite_float(raw_turn, 4),
-                    "scan_time_remaining_s": _sanitize_finite_float(
-                        nav_debug_map.get("scan_time_remaining_s", 0.0), 2
-                    ),
-                }
             payload_bytes = json.dumps(
                 payload, separators=(",", ":"), allow_nan=False
             ).encode("utf-8")

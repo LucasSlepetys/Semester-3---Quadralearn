@@ -1,49 +1,47 @@
 from __future__ import annotations
 
 import json
-import math
 import socket
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 
-# ============================================================================
-# Configuration
-# ============================================================================
+try:
+    from rpi.contracts import (
+        GoalObservation,
+        MotionCommand,
+        NavState,
+        PointCloud,
+        TelemetryPacket,
+    )
+except ImportError:
+    from contracts import (  # pyright: ignore[reportMissingImports]
+        GoalObservation,
+        MotionCommand,
+        NavState,
+        PointCloud,
+        TelemetryPacket,
+    )
+
+__all__ = ["PCWifiReceiver", "ReceiverConfig"]
 
 
 @dataclass
 class ReceiverConfig:
-    """Configuration for the non-draining-safe UDP point cloud receiver."""
+    """Configuration for the UDP telemetry receiver."""
 
     bind_ip: str = "0.0.0.0"
     port: int = 5005
-    timeout_s: float = 1.0
+    timeout_s: float = 0.05
     buffer_size: int = 65535
 
 
-# ============================================================================
-# PC Wi-Fi UDP Receiver
-# ============================================================================
-
-
 class PCWifiReceiver:
-    """UDP receiver that drains queued datagrams and returns only the latest snapshot."""
+    """UDP receiver that drains queued datagrams and returns only the latest valid TelemetryPacket."""
 
     def __init__(self, config: ReceiverConfig | None = None) -> None:
         self.config = config if config is not None else ReceiverConfig()
         self._sock: socket.socket | None = None
-
-    @property
-    def bound_port(self) -> int:
-        """Return the bound local UDP port (useful when configured with port=0)."""
-        if self._sock is not None:
-            try:
-                return int(self._sock.getsockname()[1])
-            except OSError:
-                pass
-        return int(self.config.port)
 
     def start(self) -> None:
         """Bind the UDP socket and configure receive timeout."""
@@ -58,8 +56,8 @@ class PCWifiReceiver:
             raise
         self._sock = sock
 
-    def receive_point_cloud(self) -> dict[str, Any] | None:
-        """Wait for one packet up to timeout_s, drain any queued packets, and return the latest valid one."""
+    def receive(self) -> TelemetryPacket | None:
+        """Wait up to timeout_s for a packet, drain queued packets, and return the latest valid one."""
         sock = self._sock
         if sock is None:
             return None
@@ -100,133 +98,81 @@ class PCWifiReceiver:
             except OSError:
                 pass
 
-    # ------------------------------------------------------------------
-    # Internal decoding
-    # ------------------------------------------------------------------
-
     @staticmethod
-    def _finite_float(value: Any) -> float | None:
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return None
-        try:
-            num = float(value)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        return num if math.isfinite(num) else None
-
-    @classmethod
-    def _parse_goal(cls, raw_goal: Any) -> dict[str, Any] | None:
-        if not isinstance(raw_goal, dict):
-            return None
-        detected = raw_goal.get("detected")
-        if not isinstance(detected, bool):
-            return None
-        x = cls._finite_float(raw_goal.get("x"))
-        y = cls._finite_float(raw_goal.get("y"))
-        yaw = cls._finite_float(raw_goal.get("yaw"))
-        timestamp = cls._finite_float(raw_goal.get("timestamp"))
-        if x is None or y is None or yaw is None or timestamp is None:
-            return None
-        return {
-            "detected": detected,
-            "x": x,
-            "y": y,
-            "yaw": yaw,
-            "timestamp": timestamp,
-        }
-
-    @classmethod
-    def _parse_nav(cls, raw_nav: Any) -> dict[str, Any] | None:
-        if not isinstance(raw_nav, dict):
-            return None
-        state = raw_nav.get("state")
-        motion_phase = raw_nav.get("motion_phase")
-        if not isinstance(state, str) or not isinstance(motion_phase, str):
-            return None
-        forward_m_s = cls._finite_float(raw_nav.get("forward_m_s"))
-        turn_rad_s = cls._finite_float(raw_nav.get("turn_rad_s"))
-        if forward_m_s is None or turn_rad_s is None:
-            return None
-        raw_scan = raw_nav.get("scan_time_remaining_s")
-        if raw_scan is None:
-            scan_remaining = 0.0
-        else:
-            scan_remaining = cls._finite_float(raw_scan)
-            if scan_remaining is None:
-                return None
-        return {
-            "state": state,
-            "motion_phase": motion_phase,
-            "forward_m_s": forward_m_s,
-            "turn_rad_s": turn_rad_s,
-            "scan_time_remaining_s": scan_remaining,
-        }
-
-    @classmethod
-    def _decode_packet(cls, raw: bytes) -> dict[str, Any] | None:
-        """Decode and strictly validate a UTF-8 JSON point cloud datagram."""
+    def _decode_packet(raw: bytes) -> TelemetryPacket | None:
+        """Decode and validate a UTF-8 JSON datagram into a TelemetryPacket."""
         try:
             payload = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            return None
+            if not isinstance(payload, dict):
+                return None
 
-        if not isinstance(payload, dict):
-            return None
+            # 1. PointCloud (required)
+            pc_raw = payload["point_cloud"]
+            if not isinstance(pc_raw, dict):
+                return None
+            raw_ts = pc_raw["timestamp"]
+            raw_xy = pc_raw["xy"]
+            raw_tags = pc_raw["tags"]
+            if not isinstance(raw_xy, list) or not isinstance(raw_tags, list):
+                return None
 
-        if "timestamp" not in payload or "xy" not in payload or "tags" not in payload:
-            return None
-
-        timestamp = cls._finite_float(payload["timestamp"])
-        if timestamp is None:
-            return None
-
-        raw_xy = payload["xy"]
-        if not isinstance(raw_xy, list):
-            return None
-
-        if len(raw_xy) == 0:
-            xy = np.empty((0, 2), dtype=np.float64)
-        else:
-            for row in raw_xy:
-                if not isinstance(row, list) or len(row) != 2:
-                    return None
+            if len(raw_xy) == 0 and len(raw_tags) == 0:
+                point_cloud = PointCloud.empty(raw_ts)
+            else:
+                xy = np.asarray(raw_xy, dtype=np.float64)
+                tags = np.asarray(raw_tags, dtype=np.float64)
                 if (
-                    isinstance(row[0], bool)
-                    or isinstance(row[1], bool)
-                    or not isinstance(row[0], (int, float))
-                    or not isinstance(row[1], (int, float))
+                    xy.ndim != 2
+                    or xy.shape[1] != 2
+                    or tags.ndim != 1
+                    or len(xy) != len(tags)
                 ):
                     return None
-            try:
-                xy = np.asarray(raw_xy, dtype=np.float64)
-            except (TypeError, ValueError):
-                return None
-            if xy.ndim != 2 or xy.shape[1] != 2:
-                return None
-            if not np.isfinite(xy).all():
+                pts = np.empty((len(xy), 4), dtype=np.float64)
+                pts[:, :2] = xy
+                pts[:, 2] = tags
+                pts[:, 3] = float(raw_ts)
+                point_cloud = PointCloud(points=pts, timestamp=raw_ts)
+
+            # 2. MotionCommand (optional)
+            cmd_raw = payload.get("motion_command")
+            if cmd_raw is None:
+                motion_command = None
+            elif isinstance(cmd_raw, dict):
+                motion_command = MotionCommand(**cmd_raw)
+            else:
                 return None
 
-        raw_tags = payload["tags"]
-        if not isinstance(raw_tags, list) or len(raw_tags) != xy.shape[0]:
+            # 3. NavState (optional)
+            nav_raw = payload.get("nav_state")
+            if nav_raw is None:
+                nav_state = None
+            elif isinstance(nav_raw, str):
+                nav_state = NavState(nav_raw)
+            else:
+                return None
+
+            # 4. GoalObservation (optional)
+            goal_raw = payload.get("goal")
+            if goal_raw is None:
+                goal = None
+            elif isinstance(goal_raw, dict):
+                goal = GoalObservation(**goal_raw)
+            else:
+                return None
+
+            return TelemetryPacket(
+                point_cloud=point_cloud,
+                motion_command=motion_command,
+                nav_state=nav_state,
+                goal=goal,
+            )
+        except (
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            KeyError,
+            TypeError,
+            ValueError,
+            OverflowError,
+        ):
             return None
-
-        parsed_tags: list[int] = []
-        for tag in raw_tags:
-            tag_num = cls._finite_float(tag)
-            if tag_num is None:
-                return None
-            tag_int = int(tag_num)
-            if tag_int != tag_num or tag_int < -128 or tag_int > 127:
-                return None
-            parsed_tags.append(tag_int)
-
-        tags = np.asarray(parsed_tags, dtype=np.int8).reshape(-1)
-        goal = cls._parse_goal(payload.get("goal"))
-        nav = cls._parse_nav(payload.get("nav"))
-        return {
-            "timestamp": timestamp,
-            "xy": xy,
-            "tags": tags,
-            "goal": goal,
-            "nav": nav,
-        }
