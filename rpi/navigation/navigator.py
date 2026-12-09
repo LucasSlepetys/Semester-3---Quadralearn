@@ -18,6 +18,7 @@ except ImportError:
     from contracts import (  # pyright: ignore[reportMissingImports]
         GoalObservation,
         MotionCommand,
+        NavState,
         OdomPose,
         PointCloud,
     )
@@ -349,6 +350,7 @@ class AutonomousNavigator:
             return self._pack_output(0.0, 0.0, t_now)
 
         # 2. Optional sensor freshness watchdog
+        # consider removing
         if self._config.sensor_timeout_s is not None and not self._are_sensors_fresh(
             timestamps, t_now
         ):

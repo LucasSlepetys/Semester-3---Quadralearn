@@ -3,21 +3,17 @@ from __future__ import annotations
 import math
 import threading
 import time
-from collections.abc import Callable
+from typing import Callable, List, Optional, Tuple
 
 import cv2
+import cv2.aruco as aruco
 import numpy as np
-from cv2 import aruco
 from picamera2 import Picamera2
 
 try:
-    from ..contracts import GoalObservation, PointCloud, PointTag
+    from rpi.contracts import GoalObservation, PointCloud, PointTag
 except ImportError:
-    from contracts import (  # pyright: ignore[reportMissingImports]
-        GoalObservation,
-        PointCloud,
-        PointTag,
-    )
+    from contracts import GoalObservation, PointCloud, PointTag
 
 # --- DEFAULT PHYSICAL MOUNT GEOMETRY (UPDATE FOR ROBOT CHASSIS) ---
 DEFAULT_CAM_HEIGHT_M = 0.095
@@ -25,11 +21,10 @@ DEFAULT_CAM_PITCH_RAD = math.radians(32.0)  # Positive = tilted downward
 DEFAULT_CAM_ROLL_RAD = 0.0
 DEFAULT_CAM_X_OFFSET_M = 0.0  # Forward offset from body center
 
-# --- DEFAULT RED TAPE HSV & FLOOR SAMPLING ---
-DEFAULT_RED_LOW_1 = np.array([0, 155, 70], dtype=np.uint8)
-DEFAULT_RED_HIGH_1 = np.array([7, 255, 255], dtype=np.uint8)
-DEFAULT_RED_LOW_2 = np.array([170, 155, 70], dtype=np.uint8)
-DEFAULT_RED_HIGH_2 = np.array([179, 255, 255], dtype=np.uint8)
+# --- DEFAULT RED TAPE CIELAB & FLOOR SAMPLING ---
+# OpenCV 8-bit LAB: L (0-255 brightness), a (128=neutral, >128=red), b (blue-yellow)
+DEFAULT_LAB_LOW = np.array([40, 186, 0], dtype=np.uint8)
+DEFAULT_LAB_HIGH = np.array([255, 255, 255], dtype=np.uint8)
 MIN_CONTOUR_AREA = 300
 CONTOUR_STEP_PX = 8
 FLOOR_GRID_RES_M = 0.02  # Downsample to evenly spaced 2 cm 2D floor points
@@ -76,7 +71,7 @@ def _body_rotation(pitch_rad: float, roll_rad: float = 0.0) -> np.ndarray:
     return rx @ ry
 
 
-def _sample_contour_uniform(cnt: np.ndarray, step_px: int) -> list[tuple[int, int]]:
+def _sample_contour_uniform(cnt: np.ndarray, step_px: int) -> List[Tuple[int, int]]:
     pts = cnt.reshape(-1, 2).astype(np.float64)
     if len(pts) < 2:
         return []
@@ -94,13 +89,13 @@ def _sample_contour_uniform(cnt: np.ndarray, step_px: int) -> list[tuple[int, in
 
 
 def _downsample_floor_grid(
-    pts_xy: list[tuple[float, float]], grid_res_m: float
-) -> list[tuple[float, float]]:
+    pts_xy: List[Tuple[float, float]], grid_res_m: float
+) -> List[Tuple[float, float]]:
     """Keep at most one point per grid_res_m x grid_res_m floor cell."""
     seen = set()
-    out: list[tuple[float, float]] = []
+    out: List[Tuple[float, float]] = []
     for x_b, y_b in pts_xy:
-        cell = (round(x_b / grid_res_m), (round(y_b / grid_res_m)))
+        cell = (int(round(x_b / grid_res_m)), int(round(y_b / grid_res_m)))
         if cell not in seen:
             seen.add(cell)
             out.append((x_b, y_b))
@@ -124,9 +119,9 @@ class CameraInterface:
         cam_pitch_rad: float = DEFAULT_CAM_PITCH_RAD,
         cam_roll_rad: float = DEFAULT_CAM_ROLL_RAD,
         cam_x_offset_m: float = DEFAULT_CAM_X_OFFSET_M,
-        target_marker_id: int | None = None,
+        target_marker_id: Optional[int] = None,
         target_hz: float = 8.0,
-        imu_provider: Callable[[], tuple[float, float]] | None = None,
+        imu_provider: Optional[Callable[[], Tuple[float, float]]] = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.cam_height_m = float(cam_height_m)
@@ -138,10 +133,8 @@ class CameraInterface:
         self.imu_provider = imu_provider
         self.clock = clock
 
-        self.red_low_1 = DEFAULT_RED_LOW_1.copy()
-        self.red_high_1 = DEFAULT_RED_HIGH_1.copy()
-        self.red_low_2 = DEFAULT_RED_LOW_2.copy()
-        self.red_high_2 = DEFAULT_RED_HIGH_2.copy()
+        self.lab_low = DEFAULT_LAB_LOW.copy()
+        self.lab_high = DEFAULT_LAB_HIGH.copy()
         self._open_kernel = np.ones((3, 3), np.uint8)
         self._close_kernel = np.ones((5, 5), np.uint8)
 
@@ -155,10 +148,10 @@ class CameraInterface:
         self._latest_goal: GoalObservation = GoalObservation.not_detected(0.0)
         self._latest_boundary: PointCloud = PointCloud.empty(0.0)
 
-        self._picam2: Picamera2 | None = None
+        self._picam2: Optional[Picamera2] = None
         self._stop_event = threading.Event()
         self._first_frame_event = threading.Event()
-        self._thread: threading.Thread | None = None
+        self._thread: Optional[threading.Thread] = None
 
     def start(self, timeout_s: float = 5.0) -> None:
         """Initialize PiCamera2, start background loop, and wait for the first processed frame."""
@@ -216,12 +209,12 @@ class CameraInterface:
         with self._lock:
             return self._latest_boundary
 
-    def get_latest(self) -> tuple[GoalObservation, PointCloud]:
+    def get_latest(self) -> Tuple[GoalObservation, PointCloud]:
         """Non-blocking: return (GoalObservation, PointCloud) atomically."""
         with self._lock:
             return self._latest_goal, self._latest_boundary
 
-    def _get_tilt_rad(self) -> tuple[float, float]:
+    def _get_tilt_rad(self) -> Tuple[float, float]:
         if self.imu_provider is not None:
             imu_roll, imu_pitch = self.imu_provider()
         else:
@@ -274,17 +267,15 @@ class CameraInterface:
     def _detect_boundary(
         self, frame: np.ndarray, rot_mat: np.ndarray, ts: float
     ) -> PointCloud:
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        m1 = cv2.inRange(hsv, self.red_low_1, self.red_high_1)
-        m2 = cv2.inRange(hsv, self.red_low_2, self.red_high_2)
-        raw_mask = cv2.bitwise_or(m1, m2)
+        lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+        raw_mask = cv2.inRange(lab, self.lab_low, self.lab_high)
         raw_mask = cv2.morphologyEx(raw_mask, cv2.MORPH_OPEN, self._open_kernel)
         raw_mask = cv2.morphologyEx(raw_mask, cv2.MORPH_CLOSE, self._close_kernel)
 
         contours, _ = cv2.findContours(
             raw_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE
         )
-        uv_samples: list[tuple[int, int]] = []
+        uv_samples: List[Tuple[int, int]] = []
         for cnt in contours:
             if cv2.contourArea(cnt) >= MIN_CONTOUR_AREA:
                 uv_samples.extend(_sample_contour_uniform(cnt, CONTOUR_STEP_PX))
@@ -295,7 +286,7 @@ class CameraInterface:
         pts_arr = np.array(uv_samples, dtype=np.float32).reshape(-1, 1, 2)
         undist = cv2.undistortPoints(pts_arr, K, DIST).reshape(-1, 2)
 
-        floor_xy: list[tuple[float, float]] = []
+        floor_xy: List[Tuple[float, float]] = []
         for xn, yn in undist:
             ray = rot_mat @ np.array([1.0, -float(xn), -float(yn)], dtype=np.float64)
             if ray[2] >= -0.05:

@@ -15,14 +15,18 @@ from collections.abc import Sequence
 
 try:
     from rpi.contracts import NavState, TelemetryPacket
+    from rpi.navigation import AutonomousNavigator, NavigationConfig
     from rpi.point_memory.obstacle_memory import ObstacleMemory, ObstacleMemoryConfig
     from rpi.rpi_pc_comm.rpi_wifi_sender import RPiWifiSender, SenderConfig
-    from rpi.search_algorithm import AutonomousNavigator, NavigationConfig
     from rpi.sensor_interfaces.camera_interface import CameraInterface
 except ImportError:
     from contracts import (  # pyright: ignore[reportMissingImports]
         NavState,
         TelemetryPacket,
+    )
+    from navigation import (  # pyright: ignore[reportMissingImports]
+        AutonomousNavigator,
+        NavigationConfig,
     )
     from point_memory.obstacle_memory import (  # pyright: ignore[reportMissingImports]
         ObstacleMemory,
@@ -31,10 +35,6 @@ except ImportError:
     from rpi_pc_comm.rpi_wifi_sender import (  # pyright: ignore[reportMissingImports]
         RPiWifiSender,
         SenderConfig,
-    )
-    from search_algorithm import (  # pyright: ignore[reportMissingImports]
-        AutonomousNavigator,
-        NavigationConfig,
     )
     from sensor_interfaces.camera_interface import (  # pyright: ignore[reportMissingImports]
         CameraInterface,
