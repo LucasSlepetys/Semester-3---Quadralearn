@@ -15,7 +15,13 @@ __all__ = [
     "OdomPose",
     "PointCloud",
     "PointTag",
+    "SystemEvent",
+    "SystemState",
+    "SystemStatus",
+    "TaskAction",
+    "TaskRequest",
     "TelemetryPacket",
+    "TeleopMotionCommand",
 ]
 
 
@@ -257,3 +263,172 @@ class TelemetryPacket:
     motion_command: MotionCommand | None = None
     nav_state: NavState | None = None
     goal: GoalObservation | None = None
+
+
+@dataclass(frozen=True)
+class TeleopMotionCommand(MotionCommand):
+    """Extended planar velocity and body-posture command for manual teleoperation."""
+
+    lateral_m_s: float = 0.0
+    roll_rad: float = 0.0
+    pitch_rad: float = 0.0
+    height_offset_m: float = 0.0
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        for name in ("lateral_m_s", "roll_rad", "pitch_rad", "height_offset_m"):
+            object.__setattr__(self, name, _to_finite_float(getattr(self, name), name))
+
+
+class SystemState(Enum):
+    """Top-level mode controlled by the SystemCoordinator FSM."""
+
+    IDLE = "IDLE"
+    AUTONOMOUS_SEARCH = "AUTONOMOUS_SEARCH"
+    MANUAL_GOAL = "MANUAL_GOAL"
+    MANUAL_TELEOP = "MANUAL_TELEOP"
+    FAULT_STOP = "FAULT_STOP"
+
+
+class TaskAction(Enum):
+    """Control action submitted to the SystemCoordinator."""
+
+    START = "START"
+    STOP = "STOP"
+
+
+class SystemEvent(Enum):
+    """Status event emitted by the SystemCoordinator on each tick."""
+
+    IDLE = "IDLE"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    STOPPED = "STOPPED"
+    REJECTED = "REJECTED"
+    FAULT = "FAULT"
+
+
+_ACTIVE_TARGET_STATES: frozenset[SystemState] = frozenset(
+    {
+        SystemState.AUTONOMOUS_SEARCH,
+        SystemState.MANUAL_GOAL,
+        SystemState.MANUAL_TELEOP,
+    }
+)
+
+
+@dataclass(frozen=True)
+class TaskRequest:
+    """Validated user/interface request to start or stop a coordinator task."""
+
+    action: TaskAction
+    target_state: SystemState | None = None
+    distance_m: float = 0.0
+    angle_rad: float = 0.0
+    speed_m_s: float | None = None
+    turn_rad_s: float | None = None
+    use_odometry: bool = False
+    timestamp: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.action, TaskAction):
+            raise TypeError(f"action must be a TaskAction, got {self.action!r}")
+
+        if self.action == TaskAction.START:
+            if (
+                not isinstance(self.target_state, SystemState)
+                or self.target_state not in _ACTIVE_TARGET_STATES
+            ):
+                raise ValueError(
+                    "target_state for START must be one of "
+                    "AUTONOMOUS_SEARCH, MANUAL_GOAL, or MANUAL_TELEOP, "
+                    f"got {self.target_state!r}"
+                )
+            target: SystemState | None = self.target_state
+        else:
+            target = None
+
+        dist = _to_finite_float(self.distance_m, "distance_m")
+        angle = _to_finite_float(self.angle_rad, "angle_rad")
+
+        speed: float | None
+        if self.speed_m_s is not None:
+            speed = _to_finite_float(self.speed_m_s, "speed_m_s")
+            if speed <= 0.0:
+                raise ValueError(f"speed_m_s must be > 0, got {speed!r}")
+        else:
+            speed = None
+
+        turn: float | None
+        if self.turn_rad_s is not None:
+            turn = _to_finite_float(self.turn_rad_s, "turn_rad_s")
+            if turn <= 0.0:
+                raise ValueError(f"turn_rad_s must be > 0, got {turn!r}")
+        else:
+            turn = None
+
+        if not isinstance(self.use_odometry, (bool, np.bool_)):
+            raise TypeError(f"use_odometry must be a bool, got {self.use_odometry!r}")
+        use_odom = bool(self.use_odometry)
+        ts = _to_finite_float(self.timestamp, "timestamp")
+
+        object.__setattr__(self, "target_state", target)
+        object.__setattr__(self, "distance_m", dist)
+        object.__setattr__(self, "angle_rad", angle)
+        object.__setattr__(self, "speed_m_s", speed)
+        object.__setattr__(self, "turn_rad_s", turn)
+        object.__setattr__(self, "use_odometry", use_odom)
+        object.__setattr__(self, "timestamp", ts)
+
+    @classmethod
+    def stop(cls, timestamp: float = 0.0) -> TaskRequest:
+        """Create a validated STOP request."""
+        return cls(action=TaskAction.STOP, target_state=None, timestamp=timestamp)
+
+    @classmethod
+    def start(
+        cls,
+        target_state: SystemState,
+        distance_m: float = 0.0,
+        angle_rad: float = 0.0,
+        speed_m_s: float | None = None,
+        turn_rad_s: float | None = None,
+        use_odometry: bool = False,
+        timestamp: float = 0.0,
+    ) -> TaskRequest:
+        """Create a validated START request for an active system task."""
+        return cls(
+            action=TaskAction.START,
+            target_state=target_state,
+            distance_m=distance_m,
+            angle_rad=angle_rad,
+            speed_m_s=speed_m_s,
+            turn_rad_s=turn_rad_s,
+            use_odometry=use_odometry,
+            timestamp=timestamp,
+        )
+
+
+@dataclass(frozen=True)
+class SystemStatus:
+    """Immutable coordinator status snapshot emitted on every step."""
+
+    state: SystemState
+    event: SystemEvent
+    message: str = ""
+    nav_state: NavState | None = None
+    timestamp: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.state, SystemState):
+            raise TypeError(f"state must be a SystemState, got {self.state!r}")
+        if not isinstance(self.event, SystemEvent):
+            raise TypeError(f"event must be a SystemEvent, got {self.event!r}")
+        if not isinstance(self.message, str):
+            raise TypeError(f"message must be a str, got {self.message!r}")
+        if self.nav_state is not None and not isinstance(self.nav_state, NavState):
+            raise TypeError(
+                f"nav_state must be a NavState or None, got {self.nav_state!r}"
+            )
+        ts = _to_finite_float(self.timestamp, "timestamp")
+        object.__setattr__(self, "timestamp", ts)

@@ -84,7 +84,7 @@ class PointCloudVisualizer:
             [],
             s=self.config.point_size,
             c=self.config.obstacle_color,
-            label="Obstacle (LiDAR)",
+            label="Obstacle (walls)",
         )
         self._boundary_artist = self._ax.scatter(
             [],
@@ -99,7 +99,7 @@ class PointCloudVisualizer:
             marker="*",
             s=120,
             c="tab:green",
-            label="Goal (ArUco)",
+            label="Goal (marker)",
         )
         self._ax.legend(loc="lower right", fontsize="small")
 
@@ -169,7 +169,7 @@ class PointCloudVisualizer:
             self._closed = True
 
     def is_open(self) -> bool:
-        """Return True iff started, not closed, and figure still exists."""
+        """Return True if started, not closed, and figure still exists."""
         return (
             not self._closed
             and self._fig is not None
