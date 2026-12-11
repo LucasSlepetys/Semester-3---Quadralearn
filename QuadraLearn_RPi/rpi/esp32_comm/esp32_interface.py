@@ -1,0 +1,526 @@
+from __future__ import annotations
+
+import math
+import queue
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Protocol
+
+try:
+    from ..contracts import ImuReading, OdomPose, PointCloud, PointTag
+except ImportError:
+    from rpi.contracts import (  # pyright: ignore[reportMissingImports]
+        ImuReading,
+        OdomPose,
+        PointCloud,
+        PointTag,
+    )
+
+__all__ = [
+    "Esp32Interface",
+    "Esp32InterfaceConfig",
+    "RobotClientProtocol",
+]
+
+
+class RobotClientProtocol(Protocol):
+    """Minimal interface satisfied by both RobotClient and PC unit-test fakes."""
+
+    def connect(self) -> None: ...
+    def close(self) -> None: ...
+    def get_imu(self) -> dict[str, Any]: ...
+    def request(
+        self, module: str, command: str, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]: ...
+
+
+def _to_finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _to_nonneg_int(value: Any) -> int | None:
+    num = _to_finite_float(value)
+    if num is None or num < 0.0 or math.floor(num) != num:
+        return None
+    return int(num)
+
+
+@dataclass(frozen=True)
+class Esp32InterfaceConfig:
+    """Polling rates, freshness thresholds, and feature toggles for Esp32Interface."""
+
+    poll_hz: float = 15.0
+    max_esp_age_us: int = 250_000
+    max_cache_age_s: float = 0.50
+    enable_imu: bool = True
+    enable_odometry: bool = True
+    enable_luna: bool = False
+
+    def __post_init__(self) -> None:
+        poll_hz = _to_finite_float(self.poll_hz)
+        if poll_hz is None or poll_hz <= 0.0:
+            raise ValueError(f"poll_hz must be finite and > 0, got {self.poll_hz!r}")
+        max_cache = _to_finite_float(self.max_cache_age_s)
+        if max_cache is None or max_cache <= 0.0:
+            raise ValueError(
+                f"max_cache_age_s must be finite and > 0, got {self.max_cache_age_s!r}"
+            )
+        if isinstance(self.max_esp_age_us, bool) or not isinstance(
+            self.max_esp_age_us, int
+        ):
+            raise TypeError(
+                f"max_esp_age_us must be an int, got {self.max_esp_age_us!r}"
+            )
+        if self.max_esp_age_us <= 0:
+            raise ValueError(f"max_esp_age_us must be > 0, got {self.max_esp_age_us!r}")
+        for flag_name in ("enable_imu", "enable_odometry", "enable_luna"):
+            if not isinstance(getattr(self, flag_name), bool):
+                raise TypeError(
+                    f"{flag_name} must be a bool, got {getattr(self, flag_name)!r}"
+                )
+        object.__setattr__(self, "poll_hz", poll_hz)
+        object.__setattr__(self, "max_cache_age_s", max_cache)
+
+
+@dataclass
+class _PendingCommand:
+    module: str
+    command: str
+    params: dict[str, Any]
+    done: threading.Event = field(default_factory=threading.Event)
+    accepted: bool = False
+    code: str = "NOT_EXECUTED"
+
+
+class Esp32Interface:
+    """Single-owner background adapter around RobotClient for RPi sensor telemetry.
+
+    All UART requests run sequentially on one daemon thread so callers on the
+    10 Hz coordinator loop and CameraInterface thread read cached immutable
+    snapshots without blocking or colliding on RobotClient's request lock.
+    """
+
+    def __init__(
+        self,
+        client: RobotClientProtocol,
+        config: Esp32InterfaceConfig | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._client = client
+        self.config = config if config is not None else Esp32InterfaceConfig()
+        self._clock = clock
+        self._period_s = 1.0 / self.config.poll_hz
+
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._cmd_queue: queue.Queue[_PendingCommand] = queue.Queue()
+
+        self._healthy: bool = False
+        self._last_error: str | None = None
+
+        self._latest_imu: ImuReading | None = None
+        self._imu_ref_epoch: int | None = None
+
+        self._latest_odom: OdomPose | None = None
+        self._odom_reset_epoch: int | None = None
+        self._last_odom_esp_us: int | None = None
+
+        self._latest_lidar: PointCloud | None = None
+
+    @classmethod
+    def from_port(
+        cls,
+        port: str,
+        baud: int = 115200,
+        config: Esp32InterfaceConfig | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> Esp32Interface:
+        """Create an Esp32Interface backed by the production RobotClient."""
+        robot_client_cls: Any = None
+        try:
+            from .robot_client import RobotClient as _RobotClient
+
+            robot_client_cls = _RobotClient
+        except ImportError:
+            try:
+                from rpi.esp32_comm.robot_client import (  # pyright: ignore[reportMissingImports]
+                    RobotClient as _RobotClient,
+                )
+
+                robot_client_cls = _RobotClient
+            except ImportError as exc:
+                raise ImportError(
+                    "Could not import RobotClient from rpi.esp32_comm.robot_client."
+                ) from exc
+
+        return cls(client=robot_client_cls(port, baud=baud), config=config, clock=clock)
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def start(self) -> None:
+        """Connect RobotClient and start the background sensor polling thread."""
+        if self._thread is not None and self._thread.is_alive():
+            return
+        with self._lock:
+            self._healthy = False
+            self._last_error = None
+            self._latest_imu = None
+            self._latest_odom = None
+            self._latest_lidar = None
+            self._last_odom_esp_us = None
+
+        try:
+            self._client.connect()
+        except Exception as exc:
+            with self._lock:
+                self._last_error = f"Connect failed: {exc}"
+            raise
+
+        with self._lock:
+            self._healthy = True
+
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._poll_loop, name="Esp32Interface", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop the polling thread, unblock pending commands, and close UART."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        self._fail_pending_commands("STOPPED")
+        try:
+            self._client.close()
+        finally:
+            with self._lock:
+                self._healthy = False
+
+    def __enter__(self) -> Esp32Interface:
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.stop()
+
+    # ------------------------------------------------------------------
+    # Non-blocking getters & diagnostics
+    # ------------------------------------------------------------------
+
+    @property
+    def is_healthy(self) -> bool:
+        with self._lock:
+            return self._healthy
+
+    @property
+    def last_error(self) -> str | None:
+        with self._lock:
+            return self._last_error
+
+    @property
+    def odom_reset_epoch(self) -> int | None:
+        with self._lock:
+            return self._odom_reset_epoch
+
+    @property
+    def imu_reference_epoch(self) -> int | None:
+        with self._lock:
+            return self._imu_ref_epoch
+
+    def _is_fresh(self, sample_ts: float) -> bool:
+        return (self._clock() - sample_ts) <= self.config.max_cache_age_s
+
+    def get_imu(self) -> ImuReading | None:
+        """Return latest fresh ImuReading, or None if unavailable or stale."""
+        with self._lock:
+            imu = self._latest_imu
+        if imu is None or not self._is_fresh(imu.timestamp):
+            return None
+        return imu
+
+    def get_tilt_rad(self) -> tuple[float, float]:
+        """Non-blocking imu_provider for CameraInterface: always returns (roll, pitch) [rad]."""
+        imu = self.get_imu()
+        if imu is None:
+            return (0.0, 0.0)
+        return (imu.roll, imu.pitch)
+
+    def get_odom(self) -> OdomPose | None:
+        """Return latest fresh OdomPose, or None if waiting for floor, unavailable, or stale."""
+        with self._lock:
+            odom = self._latest_odom
+        if odom is None or not self._is_fresh(odom.timestamp):
+            return None
+        return odom
+
+    def get_lidar_cloud(self) -> PointCloud | None:
+        """Return latest fresh LiDAR PointCloud, or None until Luna route is enabled."""
+        with self._lock:
+            cloud = self._latest_lidar
+        if cloud is None or not self._is_fresh(cloud.timestamp):
+            return None
+        return cloud
+
+    # ------------------------------------------------------------------
+    # Serialized command requests
+    # ------------------------------------------------------------------
+
+    def request_odometry_reset(self, timeout_s: float = 2.0) -> tuple[bool, str]:
+        """Request ESP32 odometry/reset safely via the worker thread.
+
+        Call while IDLE or at task entry (paired with ObstacleMemory.reset()).
+        Returns (accepted, code), e.g. (True, "COMM_OK") or (False, "ODOM_NOT_ON_FLOOR").
+        """
+        if self._stop.is_set() or not self.is_healthy:
+            return (False, "NOT_CONNECTED")
+        pending = _PendingCommand(module="odometry", command="reset", params={})
+        self._cmd_queue.put(pending)
+        if not pending.done.wait(timeout=max(0.0, float(timeout_s))):
+            return (False, "TIMEOUT")
+        return (pending.accepted, pending.code)
+
+    # ------------------------------------------------------------------
+    # Worker thread & reply parsers
+    # ------------------------------------------------------------------
+
+    def _fail_pending_commands(self, code: str) -> None:
+        while True:
+            try:
+                cmd = self._cmd_queue.get_nowait()
+            except queue.Empty:
+                return
+            cmd.accepted = False
+            cmd.code = code
+            cmd.done.set()
+
+    def _drain_commands(self) -> None:
+        while not self._stop.is_set():
+            try:
+                cmd = self._cmd_queue.get_nowait()
+            except queue.Empty:
+                return
+            reply = self._client.request(cmd.module, cmd.command, cmd.params)
+            t_rx = self._clock()
+            accepted = bool(reply.get("accepted", False))
+            code = str(reply.get("code", "UNKNOWN"))
+            if accepted and cmd.module == "odometry" and cmd.command == "reset":
+                data = reply.get("data")
+                if isinstance(data, dict):
+                    self._handle_odometry_data(data, t_rx)
+            cmd.accepted = accepted
+            cmd.code = code
+            cmd.done.set()
+
+    def _poll_loop(self) -> None:
+        try:
+            while not self._stop.is_set():
+                t_start = self._clock()
+                self._drain_commands()
+                if self.config.enable_imu and not self._stop.is_set():
+                    self._poll_imu()
+                if self.config.enable_odometry and not self._stop.is_set():
+                    self._poll_odometry()
+                if self.config.enable_luna and not self._stop.is_set():
+                    self._poll_luna()
+
+                elapsed = self._clock() - t_start
+                sleep_s = self._period_s - elapsed
+                if sleep_s > 0.0:
+                    self._stop.wait(sleep_s)
+        except Exception as exc:
+            with self._lock:
+                self._healthy = False
+                self._last_error = f"{type(exc).__name__}: {exc}"
+        finally:
+            self._fail_pending_commands("LINK_LOST")
+
+    def _poll_imu(self) -> None:
+        reply = self._client.get_imu()
+        t_rx = self._clock()
+        if not reply.get("accepted"):
+            return
+        data = reply.get("data")
+        if not isinstance(data, dict):
+            return
+
+        roll_rec = data.get("roll")
+        pitch_rec = data.get("pitch")
+        yaw_rec = data.get("yaw")
+        if not all(isinstance(r, dict) for r in (roll_rec, pitch_rec, yaw_rec)):
+            return
+
+        assert isinstance(roll_rec, dict)
+        assert isinstance(pitch_rec, dict)
+        assert isinstance(yaw_rec, dict)
+
+        angles: list[float] = []
+        ages: list[int] = []
+        for rec in (roll_rec, pitch_rec, yaw_rec):
+            val = _to_finite_float(rec.get("value_rad"))
+            age = _to_nonneg_int(rec.get("age_us"))
+            if (
+                rec.get("quality") != "VALID"
+                or val is None
+                or age is None
+                or age > self.config.max_esp_age_us
+            ):
+                with self._lock:
+                    self._latest_imu = None
+                return
+            angles.append(val)
+            ages.append(age)
+
+        # Gyro arrives independently; only attach if also valid and fresh.
+        wx = wy = wz = 0.0
+        gyro_rec = data.get("gyro")
+        if isinstance(gyro_rec, dict):
+            gyro_age = _to_nonneg_int(gyro_rec.get("age_us"))
+            xyz = gyro_rec.get("xyz_rad_s")
+            if (
+                gyro_rec.get("quality") == "VALID"
+                and gyro_age is not None
+                and gyro_age <= self.config.max_esp_age_us
+                and isinstance(xyz, list)
+                and len(xyz) == 3
+            ):
+                gx = _to_finite_float(xyz[0])
+                gy = _to_finite_float(xyz[1])
+                gz = _to_finite_float(xyz[2])
+                if gx is not None and gy is not None and gz is not None:
+                    wx, wy, wz = gx, gy, gz
+
+        t_sample = t_rx - (max(ages) * 1e-6)
+        reading = ImuReading(
+            roll=angles[0],
+            pitch=angles[1],
+            yaw=angles[2],
+            wx=wx,
+            wy=wy,
+            wz=wz,
+            timestamp=t_sample,
+        )
+        epoch = _to_nonneg_int(data.get("reference_epoch"))
+        with self._lock:
+            self._imu_ref_epoch = epoch
+            self._latest_imu = reading
+
+    def _poll_odometry(self) -> None:
+        reply = self._client.request("odometry", "get_snapshot", {})
+        t_rx = self._clock()
+        if not reply.get("accepted"):
+            return
+        data = reply.get("data")
+        if isinstance(data, dict):
+            self._handle_odometry_data(data, t_rx)
+
+    def _handle_odometry_data(self, data: dict[str, Any], t_rx: float) -> None:
+        quality = data.get("quality")
+        pose_rec = data.get("pose")
+        age_us = _to_nonneg_int(data.get("age_us"))
+        sampled_at_us = _to_nonneg_int(data.get("sampled_at_us"))
+        reset_epoch = _to_nonneg_int(data.get("reset_epoch"))
+
+        if (
+            quality != "VALID"
+            or not isinstance(pose_rec, dict)
+            or age_us is None
+            or sampled_at_us is None
+            or age_us > self.config.max_esp_age_us
+        ):
+            with self._lock:
+                self._latest_odom = None
+                if reset_epoch is not None:
+                    self._odom_reset_epoch = reset_epoch
+            return
+
+        x = _to_finite_float(pose_rec.get("x_m"))
+        y = _to_finite_float(pose_rec.get("y_m"))
+        z = _to_finite_float(pose_rec.get("z_m"))
+        roll = _to_finite_float(pose_rec.get("roll_rad"))
+        pitch = _to_finite_float(pose_rec.get("pitch_rad"))
+        yaw = _to_finite_float(pose_rec.get("yaw_rad"))
+        if any(v is None for v in (x, y, z, roll, pitch, yaw)):
+            with self._lock:
+                self._latest_odom = None
+            return
+
+        assert x is not None and y is not None and z is not None
+        assert roll is not None and pitch is not None and yaw is not None
+
+        with self._lock:
+            epoch_changed = (
+                reset_epoch is not None and reset_epoch != self._odom_reset_epoch
+            )
+            sample_advanced = (
+                self._last_odom_esp_us is None
+                or sampled_at_us != self._last_odom_esp_us
+            )
+            if (
+                not epoch_changed
+                and not sample_advanced
+                and self._latest_odom is not None
+            ):
+                # ESP32 has not produced a newer pose (e.g. frozen stance or fast poll).
+                return
+
+            t_sample = t_rx - (age_us * 1e-6)
+            if (
+                self._latest_odom is not None
+                and t_sample <= self._latest_odom.timestamp
+            ):
+                t_sample = math.nextafter(self._latest_odom.timestamp, math.inf)
+
+            self._latest_odom = OdomPose(
+                x=x,
+                y=y,
+                z=z,
+                roll=roll,
+                pitch=pitch,
+                yaw=yaw,
+                timestamp=t_sample,
+            )
+            self._last_odom_esp_us = sampled_at_us
+            if reset_epoch is not None:
+                self._odom_reset_epoch = reset_epoch
+
+    def _poll_luna(self) -> None:
+        # Placeholder until luna/get_snapshot is implemented on the ESP32.
+        reply = self._client.request("luna", "get_snapshot", {})
+        t_rx = self._clock()
+        if not reply.get("accepted"):
+            return
+        data = reply.get("data")
+        if not isinstance(data, dict):
+            return
+        age_us = _to_nonneg_int(data.get("age_us"))
+        points_xy = data.get("points_xy_m")
+        if (
+            data.get("quality") != "VALID"
+            or age_us is None
+            or age_us > self.config.max_esp_age_us
+            or not isinstance(points_xy, list)
+        ):
+            with self._lock:
+                self._latest_lidar = None
+            return
+        t_sample = t_rx - (age_us * 1e-6)
+        try:
+            cloud = PointCloud.from_xy(points_xy, PointTag.OBSTACLE, t_sample)
+        except (TypeError, ValueError):
+            with self._lock:
+                self._latest_lidar = None
+            return
+        with self._lock:
+            self._latest_lidar = cloud

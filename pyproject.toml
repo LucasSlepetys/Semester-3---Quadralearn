@@ -1,0 +1,2 @@
+[tool.pyright]
+extraPaths = ["QuadraLearn_RPi", "QuadraLearn_PC"]

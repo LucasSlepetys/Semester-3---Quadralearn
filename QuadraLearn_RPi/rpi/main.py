@@ -1,0 +1,284 @@
+"""
+no telemetry, no teleop, no odometry:
+python -m rpi.main --initial-mode idle
+
+avoidance algorithm 1 with telemetry:
+python -m rpi.main --pc-ip <PC-IP> --telemetry-port 5005
+
+avoidance algorithm 1 with ESP32 odometry/IMU and telemetry:
+python -m rpi.main --pc-ip <PC-IP> --telemetry-port 5005 --esp32-port /dev/ttyUSB0 --avoidance-phase 1 --odometry-shifting
+
+avoidance algorithm 1 with teleop with telemetry:
+python -m rpi.main --pc-ip <PC-IP> --telemetry-port 5005 --initial-mode teleop --teleop-port 5006
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import time
+from collections.abc import Sequence
+from typing import Any
+
+try:
+    from rpi.contracts import SystemState, TaskRequest
+    from rpi.coordinator import (
+        AutonomousSearchTask,
+        BaseTask,
+        ManualGoalTask,
+        ManualTeleopTask,
+        SensorSnapshot,
+        SystemCoordinator,
+    )
+    from rpi.esp32_comm.esp32_interface import Esp32Interface
+    from rpi.navigation import AutonomousNavigator, NavigationConfig
+    from rpi.pc_comm.teleop_receiver import RPiTeleopReceiver, TeleopReceiverConfig
+    from rpi.pc_comm.wifi_sender import RPiWifiSender, SenderConfig
+    from rpi.point_memory.obstacle_memory import ObstacleMemory, ObstacleMemoryConfig
+except ImportError:
+    from contracts import (  # pyright: ignore[reportMissingImports]
+        SystemState,
+        TaskRequest,
+    )
+    from coordinator import (  # pyright: ignore[reportMissingImports]
+        AutonomousSearchTask,
+        BaseTask,
+        ManualGoalTask,
+        ManualTeleopTask,
+        SensorSnapshot,
+        SystemCoordinator,
+    )
+    from esp32_comm.esp32_interface import (  # pyright: ignore[reportMissingImports]
+        Esp32Interface,
+    )
+    from navigation import (  # pyright: ignore[reportMissingImports]
+        AutonomousNavigator,
+        NavigationConfig,
+    )
+    from pc_comm.teleop_receiver import (  # pyright: ignore[reportMissingImports]
+        RPiTeleopReceiver,
+        TeleopReceiverConfig,
+    )
+    from pc_comm.wifi_sender import (  # pyright: ignore[reportMissingImports]
+        RPiWifiSender,
+        SenderConfig,
+    )
+    from point_memory.obstacle_memory import (  # pyright: ignore[reportMissingImports]
+        ObstacleMemory,
+        ObstacleMemoryConfig,
+    )
+
+_CameraInterface: Any
+try:
+    from rpi.sensors.camera_interface import CameraInterface as _CameraInterface
+except ImportError:
+    try:
+        from sensors.camera_interface import (  # pyright: ignore[reportMissingImports]
+            CameraInterface as _CameraInterface,
+        )
+    except ImportError:
+        _CameraInterface = None
+
+CameraInterface: Any = _CameraInterface
+
+__all__ = ["main", "parse_args", "run"]
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse command-line arguments for the RPi coordinator and telemetry loop."""
+    parser = argparse.ArgumentParser(
+        description="Run the RPi SystemCoordinator and optional UDP telemetry/teleop."
+    )
+    parser.add_argument(
+        "--pc-ip",
+        type=str,
+        default=None,
+        help="Target PC IPv4 address for telemetry (omit to disable telemetry).",
+    )
+    parser.add_argument(
+        "--telemetry-port",
+        type=int,
+        default=None,
+        help="Target telemetry UDP port (requires --pc-ip; defaults to 5005 if only --pc-ip is given).",
+    )
+    parser.add_argument(
+        "--teleop-port",
+        type=int,
+        nargs="?",
+        const=5006,
+        default=None,
+        help="Enable PC-to-RPi teleop on this local UDP port (default 5006 if flag is given without a number; omit to disable).",
+    )
+    parser.add_argument(
+        "--hz", type=float, default=10.0, help="Loop frequency in Hz (default: 10.0)."
+    )
+    parser.add_argument(
+        "--avoidance-phase",
+        "--phase",
+        dest="avoidance_phase",
+        type=int,
+        choices=(1, 2),
+        default=1,
+        help="Avoidance phase: 1 = Walk-Stop-Turn, 2 = VFH+ (default: 1).",
+    )
+    parser.add_argument(
+        "--odometry-shifting",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable odometry-shifted spatial memory (default: disabled).",
+    )
+    parser.add_argument(
+        "--initial-mode",
+        type=str,
+        choices=("idle", "autonomous", "teleop"),
+        default="idle",
+        help="Initial coordinator mode at startup.",
+    )
+    parser.add_argument(
+        "--esp32-port",
+        type=str,
+        default=None,
+        help="ESP32 USB-to-UART serial port (e.g. /dev/ttyUSB0); omit to disable.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.pc_ip is not None:
+        args.pc_ip = args.pc_ip.strip()
+        if not args.pc_ip:
+            parser.error("--pc-ip must not be empty")
+    if args.esp32_port is not None:
+        args.esp32_port = args.esp32_port.strip()
+        if not args.esp32_port:
+            parser.error("--esp32-port must not be empty")
+    if args.telemetry_port is not None and args.pc_ip is None:
+        parser.error("--telemetry-port requires --pc-ip")
+    if args.pc_ip is not None and args.telemetry_port is None:
+        args.telemetry_port = 5005
+    if args.telemetry_port is not None and not (1 <= args.telemetry_port <= 65535):
+        parser.error("--telemetry-port must be between 1 and 65535")
+    if args.teleop_port is not None and not (1 <= args.teleop_port <= 65535):
+        parser.error("--teleop-port must be between 1 and 65535")
+    if not math.isfinite(args.hz) or args.hz <= 0.0:
+        parser.error("--hz must be finite and > 0")
+    if args.teleop_port is None and args.initial_mode == "teleop":
+        parser.error("--initial-mode teleop requires --teleop-port")
+    return args
+
+
+def _initial_request_for_mode(initial_mode: str) -> TaskRequest | None:
+    if initial_mode == "autonomous":
+        return TaskRequest.start(SystemState.AUTONOMOUS_SEARCH)
+    if initial_mode == "teleop":
+        return TaskRequest.start(SystemState.MANUAL_TELEOP)
+    if initial_mode == "idle":
+        return None
+    raise ValueError(f"Unsupported initial_mode: {initial_mode!r}")
+
+
+def run(
+    pc_ip: str | None = None,
+    telemetry_port: int | None = None,
+    hz: float = 10.0,
+    avoidance_phase: int = 1,
+    odometry_shifting: bool = False,
+    teleop_port: int | None = None,
+    initial_mode: str = "autonomous",
+    esp32_port: str | None = None,
+) -> None:
+    """Bootstrap hardware interfaces and run the timed SystemCoordinator loop."""
+    if CameraInterface is None:
+        raise RuntimeError(
+            "CameraInterface could not be imported (picamera2 is required on Raspberry Pi)."
+        )
+
+    pc_ip = pc_ip.strip() if pc_ip is not None else None
+    esp32_port = esp32_port.strip() if esp32_port is not None else None
+    period_s = 1.0 / float(hz)
+
+    memory = ObstacleMemory(ObstacleMemoryConfig(odometry_shifting=odometry_shifting))
+    navigator = AutonomousNavigator(
+        NavigationConfig(
+            avoidance_phase=avoidance_phase,
+            odometry_shifting=odometry_shifting,
+        )
+    )
+    sender: RPiWifiSender | None = (
+        RPiWifiSender(SenderConfig(pc_ip=pc_ip, port=telemetry_port))
+        if pc_ip is not None and telemetry_port is not None
+        else None
+    )
+    esp32: Esp32Interface | None = (
+        Esp32Interface.from_port(esp32_port) if esp32_port is not None else None
+    )
+    cam = CameraInterface(
+        target_hz=hz,
+        imu_provider=esp32.get_tilt_rad if esp32 is not None else None,
+    )
+
+    tasks: dict[SystemState, BaseTask] = {
+        SystemState.AUTONOMOUS_SEARCH: AutonomousSearchTask(
+            memory=memory, navigator=navigator
+        ),
+        SystemState.MANUAL_GOAL: ManualGoalTask(),
+    }
+    if teleop_port is not None:
+        teleop_receiver = RPiTeleopReceiver(TeleopReceiverConfig(port=teleop_port))
+        tasks[SystemState.MANUAL_TELEOP] = ManualTeleopTask(receiver=teleop_receiver)
+
+    coordinator = SystemCoordinator(tasks=tasks, telemetry_sender=sender)
+    pending_request: TaskRequest | None = _initial_request_for_mode(initial_mode)
+
+    try:
+        if esp32 is not None:
+            esp32.start()
+        cam.start()
+        if sender is not None:
+            sender.connect()
+
+        while True:
+            goal_obs, camera_cloud = cam.get_latest()
+            t_now = time.monotonic()
+            sensors = SensorSnapshot(
+                t_now=t_now,
+                camera_cloud=camera_cloud,
+                goal_obs=goal_obs,
+                lidar_cloud=esp32.get_lidar_cloud() if esp32 is not None else None,
+                odom_pose=esp32.get_odom() if esp32 is not None else None,
+            )
+
+            coordinator.step(sensors, pending_request=pending_request)
+            pending_request = None
+
+            sleep_s = max(0.0, period_s - (time.monotonic() - t_now))
+            if sleep_s > 0.0:
+                time.sleep(sleep_s)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        coordinator.shutdown()
+        cam.stop()
+        if esp32 is not None:
+            esp32.stop()
+        if sender is not None:
+            sender.close()
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    try:
+        args = parse_args(argv)
+        run(
+            pc_ip=args.pc_ip,
+            telemetry_port=args.telemetry_port,
+            hz=args.hz,
+            avoidance_phase=args.avoidance_phase,
+            odometry_shifting=args.odometry_shifting,
+            teleop_port=args.teleop_port,
+            initial_mode=args.initial_mode,
+            esp32_port=args.esp32_port,
+        )
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

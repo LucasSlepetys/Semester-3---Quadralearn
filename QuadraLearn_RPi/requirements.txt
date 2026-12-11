@@ -1,0 +1,5 @@
+pyserial==3.5
+numpy>=1.24
+opencv-python>=4.8
+# Note: picamera2 is installed via Raspberry Pi OS system packages (python3-picamera2),
+# not via pip.
