@@ -1,12 +1,15 @@
 """
-avoidance algorithm 1, no odometry:
-python -m rpi.rpi_main --pc-ip <PC-IP>
+no telemetry, no teleop, no odometry:
+python -m rpi.rpi_main --initial-mode idle
 
-avoidance algorithm 2, with odometry:
-python -m rpi.rpi_main --pc-ip <PC-IP> --avoidance-phase 2 --odometry-shifting
+avoidance algorithm 1 with telemetry:
+python -m rpi.rpi_main --pc-ip <PC-IP> --telemetry-port 5005
 
-manual teleop mode (UDP port 5006):
-python -m rpi.rpi_main --pc-ip <PC-IP> --initial-mode teleop --teleop-port 5006
+avoidance algorithm 1 with odometry and telemetry:
+python -m rpi.rpi_main --pc-ip <PC-IP> --telemetry-port 5005 --avoidance-phase 1 --odometry-shifting
+
+avoidance algorithm 1 with teleop with telemetry:
+python -m rpi.rpi_main --pc-ip <PC-IP> --telemetry-port 5005 --initial-mode teleop --teleop-port 5006
 """
 
 from __future__ import annotations
@@ -85,19 +88,27 @@ __all__ = ["main", "parse_args", "run"]
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse command-line arguments for the RPi coordinator and telemetry loop."""
     parser = argparse.ArgumentParser(
-        description="Run the RPi SystemCoordinator and stream telemetry over UDP."
+        description="Run the RPi SystemCoordinator and optional UDP telemetry/teleop."
     )
     parser.add_argument(
-        "--pc-ip", type=str, required=True, help="Target PC IPv4 address."
+        "--pc-ip",
+        type=str,
+        default=None,
+        help="Target PC IPv4 address for telemetry (omit to disable telemetry).",
     )
     parser.add_argument(
-        "--port", type=int, default=5005, help="Target telemetry UDP port (default: 5005)."
+        "--telemetry-port",
+        type=int,
+        default=None,
+        help="Target telemetry UDP port (requires --pc-ip; defaults to 5005 if only --pc-ip is given).",
     )
     parser.add_argument(
         "--teleop-port",
         type=int,
-        default=5006,
-        help="Local UDP port for PC-to-RPi manual teleop (default: 5006).",
+        nargs="?",
+        const=5006,
+        default=None,
+        help="Enable PC-to-RPi teleop on this local UDP port (default 5006 if flag is given without a number; omit to disable).",
     )
     parser.add_argument(
         "--hz", type=float, default=10.0, help="Loop frequency in Hz (default: 10.0)."
@@ -121,19 +132,27 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--initial-mode",
         type=str,
         choices=("idle", "autonomous", "teleop"),
-        default="autonomous",
-        help="Initial coordinator mode at startup (default: autonomous).",
+        default="idle",
+        help="Initial coordinator mode at startup.",
     )
     args = parser.parse_args(argv)
-    args.pc_ip = args.pc_ip.strip()
-    if not args.pc_ip:
-        parser.error("--pc-ip must not be empty")
-    if not (1 <= args.port <= 65535):
-        parser.error("--port must be between 1 and 65535")
-    if not (1 <= args.teleop_port <= 65535):
+
+    if args.pc_ip is not None:
+        args.pc_ip = args.pc_ip.strip()
+        if not args.pc_ip:
+            parser.error("--pc-ip must not be empty")
+    if args.telemetry_port is not None and args.pc_ip is None:
+        parser.error("--telemetry-port requires --pc-ip")
+    if args.pc_ip is not None and args.telemetry_port is None:
+        args.telemetry_port = 5005
+    if args.telemetry_port is not None and not (1 <= args.telemetry_port <= 65535):
+        parser.error("--telemetry-port must be between 1 and 65535")
+    if args.teleop_port is not None and not (1 <= args.teleop_port <= 65535):
         parser.error("--teleop-port must be between 1 and 65535")
     if not math.isfinite(args.hz) or args.hz <= 0.0:
         parser.error("--hz must be finite and > 0")
+    if args.teleop_port is None and args.initial_mode == "teleop":
+        parser.error("--initial-mode teleop requires --teleop-port")
     return args
 
 
@@ -148,12 +167,12 @@ def _initial_request_for_mode(initial_mode: str) -> TaskRequest | None:
 
 
 def run(
-    pc_ip: str,
-    port: int = 5005,
+    pc_ip: str | None = None,
+    telemetry_port: int | None = None,
     hz: float = 10.0,
     avoidance_phase: int = 1,
     odometry_shifting: bool = False,
-    teleop_port: int = 5006,
+    teleop_port: int | None = None,
     initial_mode: str = "autonomous",
 ) -> None:
     """Bootstrap hardware interfaces and run the timed SystemCoordinator loop."""
@@ -162,7 +181,7 @@ def run(
             "CameraInterface could not be imported (picamera2 is required on Raspberry Pi)."
         )
 
-    pc_ip = pc_ip.strip()
+    pc_ip = pc_ip.strip() if pc_ip is not None else None
     period_s = 1.0 / float(hz)
 
     memory = ObstacleMemory(ObstacleMemoryConfig(odometry_shifting=odometry_shifting))
@@ -172,8 +191,11 @@ def run(
             odometry_shifting=odometry_shifting,
         )
     )
-    sender = RPiWifiSender(SenderConfig(pc_ip=pc_ip, port=port))
-    teleop_receiver = RPiTeleopReceiver(TeleopReceiverConfig(port=teleop_port))
+    sender: RPiWifiSender | None = (
+        RPiWifiSender(SenderConfig(pc_ip=pc_ip, port=telemetry_port))
+        if pc_ip is not None and telemetry_port is not None
+        else None
+    )
     cam = CameraInterface(target_hz=hz)
 
     tasks: dict[SystemState, BaseTask] = {
@@ -181,14 +203,18 @@ def run(
             memory=memory, navigator=navigator
         ),
         SystemState.MANUAL_GOAL: ManualGoalTask(),
-        SystemState.MANUAL_TELEOP: ManualTeleopTask(receiver=teleop_receiver),
     }
+    if teleop_port is not None:
+        teleop_receiver = RPiTeleopReceiver(TeleopReceiverConfig(port=teleop_port))
+        tasks[SystemState.MANUAL_TELEOP] = ManualTeleopTask(receiver=teleop_receiver)
+
     coordinator = SystemCoordinator(tasks=tasks, telemetry_sender=sender)
     pending_request: TaskRequest | None = _initial_request_for_mode(initial_mode)
 
     try:
         cam.start()
-        sender.connect()
+        if sender is not None:
+            sender.connect()
 
         while True:
             goal_obs, camera_cloud = cam.get_latest()
@@ -210,7 +236,8 @@ def run(
     finally:
         coordinator.shutdown()
         cam.stop()
-        sender.close()
+        if sender is not None:
+            sender.close()
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -218,7 +245,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         args = parse_args(argv)
         run(
             pc_ip=args.pc_ip,
-            port=args.port,
+            telemetry_port=args.telemetry_port,
             hz=args.hz,
             avoidance_phase=args.avoidance_phase,
             odometry_shifting=args.odometry_shifting,

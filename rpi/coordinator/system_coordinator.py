@@ -98,7 +98,7 @@ class SystemCoordinator:
             cloud = (
                 step_point_cloud
                 if step_point_cloud is not None
-                else sensors.camera_cloud
+                else sensors.camera_cloud  # needs adding the lidar cloud
             )
             self._telemetry_sender.send(
                 TelemetryPacket(
