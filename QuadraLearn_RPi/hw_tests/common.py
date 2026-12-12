@@ -19,8 +19,11 @@ def add_serial_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--port",
         type=str,
-        default="/dev/ttyUSB0",
-        help="ESP32 USB-to-UART serial port (default: /dev/ttyUSB0).",
+        default="/dev/serial0",
+        help=(
+            "ESP32 GPIO UART serial port (default: /dev/serial0; "
+            "alternatives: /dev/ttyAMA0 or /dev/ttyUSB0 for USB-to-UART)."
+        ),
     )
     parser.add_argument(
         "--baud",

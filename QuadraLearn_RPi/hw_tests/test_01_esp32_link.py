@@ -2,10 +2,10 @@
 Run from QuadraLearn_RPi/:
 
 default (5 s heartbeat hold, PWM stays OFF):
-python -m hw_tests.test_01_esp32_link --port /dev/ttyUSB0
+python -m hw_tests.test_01_esp32_link --port /dev/serial0
 
 longer stability hold:
-python -m hw_tests.test_01_esp32_link --port /dev/ttyUSB0 --hold-s 15
+python -m hw_tests.test_01_esp32_link --port /dev/serial0 --hold-s 15
 """
 
 from __future__ import annotations

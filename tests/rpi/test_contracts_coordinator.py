@@ -6,13 +6,14 @@ import unittest
 
 import numpy as np
 
-from pc.wifi_receiver import PCWifiReceiver
-from pc.wire_contracts import (
+from pc.telemetry_contracts import (
     MotionCommand as PcMotionCommand,
     NavState as PcNavState,
     PointTag as PcPointTag,
     TelemetryPacket as PcTelemetryPacket,
 )
+from pc.telemetry_receiver import PCWifiReceiver
+from rpi import contracts as rpi_contracts
 from rpi.contracts import (
     GoalObservation,
     MotionCommand,
@@ -25,75 +26,38 @@ from rpi.contracts import (
     TaskAction,
     TaskRequest,
     TelemetryPacket,
-    TeleopMotionCommand,
 )
-from rpi.pc_comm.wifi_sender import RPiWifiSender, SenderConfig
+from rpi.pc_comm.telemetry_sender import RPiWifiSender, SenderConfig
 
 
-class TestMotionCommandUnchangedAndTeleopCommand(unittest.TestCase):
+class TestMotionCommandContract(unittest.TestCase):
     def test_base_motion_command_contract_is_untouched(self) -> None:
         field_names = tuple(f.name for f in dataclasses.fields(MotionCommand))
         self.assertEqual(
             field_names, ("forward_m_s", "turn_rad_s", "timestamp", "source")
         )
-        cmd = MotionCommand(0.05, -0.2)
-        self.assertEqual(cmd.forward_m_s, 0.05)
-        self.assertEqual(cmd.turn_rad_s, -0.2)
+        self.assertFalse(hasattr(rpi_contracts, "TeleopMotionCommand"))
+        cmd = MotionCommand(0.015, -0.060)
+        self.assertEqual(cmd.forward_m_s, 0.015)
+        self.assertEqual(cmd.turn_rad_s, -0.060)
         self.assertEqual(cmd.timestamp, 0.0)
         self.assertEqual(cmd.source, "AUTONOMOUS")
-
-    def test_teleop_motion_command_inherits_and_defaults_to_zero(self) -> None:
-        cmd = TeleopMotionCommand(0.08, 0.35)
-        self.assertIsInstance(cmd, MotionCommand)
-        self.assertEqual(cmd.forward_m_s, 0.08)
-        self.assertEqual(cmd.turn_rad_s, 0.35)
-        self.assertEqual(cmd.lateral_m_s, 0.0)
-        self.assertEqual(cmd.roll_rad, 0.0)
-        self.assertEqual(cmd.pitch_rad, 0.0)
-        self.assertEqual(cmd.height_offset_m, 0.0)
-        self.assertEqual(cmd.timestamp, 0.0)
-        self.assertEqual(cmd.source, "AUTONOMOUS")
-
-    def test_teleop_motion_command_full_fields_and_immutability(self) -> None:
-        cmd = TeleopMotionCommand(
-            forward_m_s=0.08,
-            turn_rad_s=-0.35,
-            lateral_m_s=0.05,
-            roll_rad=0.1,
-            pitch_rad=-0.15,
-            height_offset_m=0.02,
-            timestamp=12.5,
-            source="MANUAL",
-        )
-        self.assertAlmostEqual(cmd.lateral_m_s, 0.05)
-        self.assertAlmostEqual(cmd.roll_rad, 0.1)
-        self.assertAlmostEqual(cmd.pitch_rad, -0.15)
-        self.assertAlmostEqual(cmd.height_offset_m, 0.02)
-        self.assertEqual(cmd.source, "MANUAL")
 
         with self.assertRaises(dataclasses.FrozenInstanceError):
-            cmd.pitch_rad = 0.0  # type: ignore[misc]
+            cmd.forward_m_s = 0.0  # type: ignore[misc]
 
-    def test_teleop_motion_command_rejects_invalid_numeric_fields(self) -> None:
-        for field_name in (
-            "forward_m_s",
-            "turn_rad_s",
-            "lateral_m_s",
-            "roll_rad",
-            "pitch_rad",
-            "height_offset_m",
-            "timestamp",
-        ):
+    def test_motion_command_rejects_invalid_numeric_fields(self) -> None:
+        for field_name in ("forward_m_s", "turn_rad_s", "timestamp"):
             for bad_val in (math.nan, math.inf, -math.inf):
                 with self.subTest(field=field_name, value=bad_val):
                     with self.assertRaises(ValueError):
-                        TeleopMotionCommand(**{field_name: bad_val})
+                        MotionCommand(**{field_name: bad_val})
             for bad_bool in (True, False, np.bool_(True)):
                 with self.subTest(field=field_name, value=bad_bool):
                     with self.assertRaises(TypeError):
-                        TeleopMotionCommand(**{field_name: bad_bool})
+                        MotionCommand(**{field_name: bad_bool})
 
-    def test_teleop_motion_command_serializes_with_existing_wifi_sender(self) -> None:
+    def test_manual_motion_command_serializes_with_telemetry_sender(self) -> None:
         receiver = PCWifiReceiver()
         receiver.config.bind_ip = "127.0.0.1"
         receiver.config.port = 0
@@ -107,19 +71,15 @@ class TestMotionCommandUnchangedAndTeleopCommand(unittest.TestCase):
         sender.connect()
         self.addCleanup(sender.close)
 
-        teleop_cmd = TeleopMotionCommand(
-            forward_m_s=0.08,
-            turn_rad_s=-0.35,
-            lateral_m_s=0.05,
-            roll_rad=0.1,
-            pitch_rad=-0.1,
-            height_offset_m=0.02,
+        manual_cmd = MotionCommand(
+            forward_m_s=0.015,
+            turn_rad_s=-0.060,
             timestamp=4.5,
             source="MANUAL",
         )
         pkt = TelemetryPacket(
             point_cloud=PointCloud.empty(4.5),
-            motion_command=teleop_cmd,
+            motion_command=manual_cmd,
             nav_state=None,
             goal=GoalObservation.not_detected(4.5),
         )
@@ -131,13 +91,13 @@ class TestMotionCommandUnchangedAndTeleopCommand(unittest.TestCase):
         self.assertIsInstance(received, PcTelemetryPacket)
         self.assertIsInstance(received.motion_command, PcMotionCommand)
         assert received.motion_command is not None
-        self.assertAlmostEqual(received.motion_command.forward_m_s, 0.08)
-        self.assertAlmostEqual(received.motion_command.turn_rad_s, -0.35)
+        self.assertAlmostEqual(received.motion_command.forward_m_s, 0.015)
+        self.assertAlmostEqual(received.motion_command.turn_rad_s, -0.060)
         self.assertEqual(received.motion_command.source, "MANUAL")
 
 
 class TestCrossPackageWireContracts(unittest.TestCase):
-    def test_enum_parity_between_rpi_contracts_and_pc_wire_contracts(self) -> None:
+    def test_enum_parity_between_rpi_contracts_and_pc_telemetry_contracts(self) -> None:
         self.assertEqual(
             [(t.name, int(t.value)) for t in PointTag],
             [(t.name, int(t.value)) for t in PcPointTag],

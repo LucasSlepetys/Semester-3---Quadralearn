@@ -13,11 +13,10 @@ try:
         OdomPose,
         PointCloud,
         TaskRequest,
-        TeleopMotionCommand,
     )
     from ..navigation import AutonomousNavigator
     from ..pc_comm.teleop_receiver import RPiTeleopReceiver
-    from ..point_memory.obstacle_memory import ObstacleMemory
+    from ..point_memory.point_cloud_memory import ObstacleMemory
 except ImportError:
     from rpi.contracts import (  # pyright: ignore[reportMissingImports]
         GoalObservation,
@@ -26,7 +25,6 @@ except ImportError:
         OdomPose,
         PointCloud,
         TaskRequest,
-        TeleopMotionCommand,
     )
     from rpi.navigation import (  # pyright: ignore[reportMissingImports]
         AutonomousNavigator,
@@ -34,7 +32,7 @@ except ImportError:
     from rpi.pc_comm.teleop_receiver import (  # pyright: ignore[reportMissingImports]
         RPiTeleopReceiver,
     )
-    from rpi.point_memory.obstacle_memory import (  # pyright: ignore[reportMissingImports]
+    from rpi.point_memory.point_cloud_memory import (  # pyright: ignore[reportMissingImports]
         ObstacleMemory,
     )
 
@@ -51,10 +49,6 @@ __all__ = [
 ]
 
 _TIME_EPS_S = 1e-12
-
-
-def _clamp(value: float, limit: float) -> float:
-    return max(-limit, min(limit, value))
 
 
 class TaskOutcome(Enum):
@@ -163,10 +157,10 @@ class AutonomousSearchTask(BaseTask):
 class ManualGoalConfig:
     """Velocity limits and completion tolerances for ManualGoalTask."""
 
-    default_speed_m_s: float = 0.05
-    default_turn_rad_s: float = 0.2618
-    max_speed_m_s: float = 0.15
-    max_turn_rad_s: float = 0.6
+    default_speed_m_s: float = 0.015
+    default_turn_rad_s: float = 0.060
+    max_speed_m_s: float = 0.016
+    max_turn_rad_s: float = 0.065
     distance_tolerance_m: float = 0.01
     angle_tolerance_rad: float = 0.03
 
@@ -326,17 +320,10 @@ class ManualGoalTask(BaseTask):
 
 @dataclass(frozen=True)
 class ManualTeleopConfig:
-    """Velocity, posture rate/limit, and dead-man timeout parameters for teleop."""
+    """Velocity limits and dead-man timeout parameters for 2-DOF teleop."""
 
-    max_forward_m_s: float = 0.08
-    max_lateral_m_s: float = 0.05
-    max_turn_rad_s: float = 0.35
-    pitch_rate_rad_s: float = 0.25
-    max_pitch_rad: float = 0.20
-    roll_rate_rad_s: float = 0.25
-    max_roll_rad: float = 0.20
-    height_rate_m_s: float = 0.04
-    max_height_offset_m: float = 0.03
+    max_forward_m_s: float = 0.015
+    max_turn_rad_s: float = 0.060
     deadman_timeout_s: float = 0.40
 
 
@@ -351,26 +338,15 @@ class ManualTeleopTask(BaseTask):
         self._receiver = receiver
         self.config = config if config is not None else ManualTeleopConfig()
         self._last_keys: frozenset[str] = frozenset()
-        self._roll_rad: float = 0.0
-        self._pitch_rad: float = 0.0
-        self._height_offset_m: float = 0.0
         self._last_rx_t: float | None = None
-        self._last_step_t: float = 0.0
 
     def enter(self, request: TaskRequest, sensors: SensorSnapshot) -> None:
-        del request
+        del request, sensors
         self._last_keys = frozenset()
-        self._roll_rad = 0.0
-        self._pitch_rad = 0.0
-        self._height_offset_m = 0.0
         self._last_rx_t = None
-        self._last_step_t = sensors.t_now
         self._receiver.start()
 
     def step(self, sensors: SensorSnapshot) -> TaskStepResult:
-        dt = max(0.0, sensors.t_now - self._last_step_t)
-        self._last_step_t = sensors.t_now
-
         packet_keys = self._receiver.receive_latest()
         if packet_keys is not None:
             self._last_keys = packet_keys
@@ -385,42 +361,11 @@ class ManualTeleopTask(BaseTask):
             keys = self._last_keys
 
         fwd = (int("w" in keys) - int("s" in keys)) * self.config.max_forward_m_s
-        lat = (int("q" in keys) - int("e" in keys)) * self.config.max_lateral_m_s
         turn = (int("a" in keys) - int("d" in keys)) * self.config.max_turn_rad_s
 
-        if "c" in keys:
-            self._roll_rad = 0.0
-            self._pitch_rad = 0.0
-            self._height_offset_m = 0.0
-        else:
-            pitch_delta = (
-                (int("i" in keys) - int("k" in keys))
-                * self.config.pitch_rate_rad_s
-                * dt
-            )
-            roll_delta = (
-                (int("j" in keys) - int("l" in keys)) * self.config.roll_rate_rad_s * dt
-            )
-            height_delta = (
-                (int("r" in keys) - int("f" in keys)) * self.config.height_rate_m_s * dt
-            )
-            self._pitch_rad = _clamp(
-                self._pitch_rad + pitch_delta, self.config.max_pitch_rad
-            )
-            self._roll_rad = _clamp(
-                self._roll_rad + roll_delta, self.config.max_roll_rad
-            )
-            self._height_offset_m = _clamp(
-                self._height_offset_m + height_delta, self.config.max_height_offset_m
-            )
-
-        cmd = TeleopMotionCommand(
+        cmd = MotionCommand(
             forward_m_s=fwd,
             turn_rad_s=turn,
-            lateral_m_s=lat,
-            roll_rad=self._roll_rad,
-            pitch_rad=self._pitch_rad,
-            height_offset_m=self._height_offset_m,
             timestamp=sensors.t_now,
             source="MANUAL",
         )
@@ -429,7 +374,4 @@ class ManualTeleopTask(BaseTask):
     def exit(self) -> None:
         self._receiver.close()
         self._last_keys = frozenset()
-        self._roll_rad = 0.0
-        self._pitch_rad = 0.0
-        self._height_offset_m = 0.0
         self._last_rx_t = None

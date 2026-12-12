@@ -7,7 +7,7 @@ from .teleop_receiver import (
     RPiTeleopReceiver,
     TeleopReceiverConfig,
 )
-from .wifi_sender import RPiWifiSender, SenderConfig
+from .telemetry_sender import RPiWifiSender, SenderConfig
 
 __all__ = [
     "ALLOWED_TELEOP_KEYS",

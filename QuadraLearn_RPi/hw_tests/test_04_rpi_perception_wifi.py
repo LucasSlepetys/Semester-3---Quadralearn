@@ -70,8 +70,11 @@ def _send_packet(sender, packet) -> None:
 
 def _run(args: argparse.Namespace) -> int:
     from rpi.contracts import MotionCommand, NavState, TelemetryPacket
-    from rpi.pc_comm.wifi_sender import RPiWifiSender, SenderConfig
-    from rpi.point_memory.obstacle_memory import ObstacleMemory, ObstacleMemoryConfig
+    from rpi.pc_comm.telemetry_sender import RPiWifiSender, SenderConfig
+    from rpi.point_memory.point_cloud_memory import (
+        ObstacleMemory,
+        ObstacleMemoryConfig,
+    )
     from rpi.sensors.camera_interface import CameraInterface
 
     rep = TestReporter("Stage 4 — RPi Perception (Camera + Memory) & PC WiFi Telemetry")

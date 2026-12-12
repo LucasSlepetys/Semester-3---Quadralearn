@@ -26,8 +26,8 @@ Pass an optional `NavigationConfig` to `AutonomousNavigator` to customize behavi
 | :--- | :--- | :--- |
 | `avoidance_phase` | `1` | `1` for Walk-Stop-Turn, `2` for VFH+. |
 | `odometry_shifting` | `True` | Set to `False` when running without odometry-shifted spatial memory. |
-| `max_forward_m_s` | `0.05` | Maximum forward speed command (m/s). |
-| `max_turn_rad_s` | `0.2618` | Maximum turning speed command (rad/s). |
+| `max_forward_m_s` | `0.015` | Maximum forward speed command (m/s). |
+| `max_turn_rad_s` | `0.060` | Maximum turning speed command (rad/s). |
 | `sensor_timeout_s` | `0.50` | Max allowed sensor age before triggering `FAULT_STOP` (`None` disables the watchdog). |
 | `scan_duration_s` | `2.0` | Stationary scan duration at startup and after pivots (`None` or `0.0` disables scanning). |
 | `arrival_threshold_m` | `0.05` | Distance to goal considered reached (meters). |

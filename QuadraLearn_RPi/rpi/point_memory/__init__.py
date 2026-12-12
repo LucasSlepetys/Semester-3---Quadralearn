@@ -2,6 +2,6 @@
 
 from __future__ import annotations
 
-from .obstacle_memory import ObstacleMemory, ObstacleMemoryConfig
+from .point_cloud_memory import ObstacleMemory, ObstacleMemoryConfig
 
 __all__ = ["ObstacleMemory", "ObstacleMemoryConfig"]

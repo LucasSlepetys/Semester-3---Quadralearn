@@ -13,7 +13,7 @@ import math
 from collections.abc import Sequence
 
 from .point_cloud_visualizer import PointCloudVisualizer, VisualizerConfig
-from .wifi_receiver import PCWifiReceiver, ReceiverConfig
+from .telemetry_receiver import PCWifiReceiver, ReceiverConfig
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:

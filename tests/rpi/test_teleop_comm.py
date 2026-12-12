@@ -30,6 +30,7 @@ def _poll_until_received(
 
 class TestTeleopComm(unittest.TestCase):
     def test_allowed_keys_parity_and_pure_stdlib_sender(self) -> None:
+        self.assertEqual(ALLOWED_TELEOP_KEYS, frozenset({"w", "s", "a", "d"}))
         self.assertEqual(teleop_sender.ALLOWED_TELEOP_KEYS, ALLOWED_TELEOP_KEYS)
 
         sender_path = Path(teleop_sender.__file__).resolve()
@@ -67,9 +68,13 @@ class TestTeleopComm(unittest.TestCase):
         sender.connect()
         self.addCleanup(sender.close)
 
-        self.assertTrue(sender.send_keys(["W", "a", "z", "1", "space", "I"]))
+        self.assertTrue(
+            sender.send_keys(
+                ["W", "a", "q", "e", "i", "k", "j", "l", "r", "f", "c", "z", "1", "space"]
+            )
+        )
         received = _poll_until_received(receiver)
-        self.assertEqual(received, frozenset({"w", "a", "i"}))
+        self.assertEqual(received, frozenset({"w", "a"}))
 
         # Empty key list represents key release -> frozenset() (not None).
         self.assertTrue(sender.send_keys([]))
@@ -99,7 +104,9 @@ class TestTeleopComm(unittest.TestCase):
             json.dumps({"keys": "w"}).encode("utf-8"),
             json.dumps({"keys": ["w", 123]}).encode("utf-8"),
             json.dumps({"keys": ["w"], "pad": "x" * 100}).encode("utf-8"),
-            json.dumps({"keys": ["S", "D", "unknown"]}).encode("utf-8"),
+            json.dumps({"keys": ["S", "D", "q", "e", "i", "c", "unknown"]}).encode(
+                "utf-8"
+            ),
             json.dumps({"keys": [None]}).encode("utf-8"),
         ]
         for pkt in packets:

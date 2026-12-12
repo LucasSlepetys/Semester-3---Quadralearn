@@ -55,8 +55,8 @@ class _MotionPhase(Enum):
 @dataclass
 class NavigationConfig:
     # General
-    max_forward_m_s: float = 0.05
-    max_turn_rad_s: float = 0.2618
+    max_forward_m_s: float = 0.015
+    max_turn_rad_s: float = 0.060
     robot_half_width_m: float = 0.12
     front_edge_offset_m: float = 0.0
     sensor_timeout_s: float | None = 0.50

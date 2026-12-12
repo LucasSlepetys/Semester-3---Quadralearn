@@ -1,4 +1,4 @@
-# Point Cloud Visualizer (`pc/visualize_point_cloud.py`)
+# Point Cloud Visualizer (`pc/point_cloud_visualizer.py`)
 
 ## What It Does
 `PointCloudVisualizer` opens a live 2D Matplotlib window centered on the robot and renders incoming `TelemetryPacket` snapshots. It displays:
@@ -7,7 +7,7 @@
 * **Goal marker:** Detected ArUco goal position.
 * **HUD overlays:** Current navigation state, motion command, and goal status.
 
-The visualizer expects validated `TelemetryPacket` objects (from `rpi/contracts.py`) and is intended to be driven by an external loop (such as `pc/pc_main.py`).
+The visualizer expects validated `TelemetryPacket` objects (from `pc/telemetry_contracts.py`) and is intended to be driven by an external loop (such as `pc/main.py`).
 
 ---
 
@@ -39,8 +39,8 @@ Optional configuration dataclass passed to `PointCloudVisualizer(config)`.
 ## Minimal Usage Example
 
 ```python
-from pc.pc_wifi_receiver import PCWifiReceiver
-from pc.visualize_point_cloud import PointCloudVisualizer, VisualizerConfig
+from pc.point_cloud_visualizer import PointCloudVisualizer, VisualizerConfig
+from pc.telemetry_receiver import PCWifiReceiver
 
 # 1. Configure and create the visualizer
 config = VisualizerConfig(max_range_m=1.0, title="Quadruped Live View")

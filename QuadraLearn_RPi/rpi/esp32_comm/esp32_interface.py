@@ -5,13 +5,14 @@ import queue
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Protocol, Self
+from typing import Any, Callable, Protocol
 
 try:
-    from ..contracts import ImuReading, OdomPose, PointCloud, PointTag
+    from ..contracts import ImuReading, MotionCommand, OdomPose, PointCloud, PointTag
 except ImportError:
     from rpi.contracts import (  # pyright: ignore[reportMissingImports]
         ImuReading,
+        MotionCommand,
         OdomPose,
         PointCloud,
         PointTag,
@@ -22,6 +23,8 @@ __all__ = [
     "Esp32InterfaceConfig",
     "RobotClientProtocol",
 ]
+
+_MOTION_EPS = 1e-4
 
 
 class RobotClientProtocol(Protocol):
@@ -102,11 +105,11 @@ class _PendingCommand:
 
 
 class Esp32Interface:
-    """Single-owner background adapter around RobotClient for RPi sensor telemetry.
+    """Single-owner background adapter around RobotClient for RPi telemetry & locomotion.
 
     All UART requests run sequentially on one daemon thread so callers on the
     10 Hz coordinator loop and CameraInterface thread read cached immutable
-    snapshots without blocking or colliding on RobotClient's request lock.
+    snapshots and enqueue latest-wins motion commands without blocking on UART.
     """
 
     def __init__(
@@ -127,6 +130,7 @@ class Esp32Interface:
 
         self._healthy: bool = False
         self._last_error: str | None = None
+        self._last_motion_error: str | None = None
 
         self._latest_imu: ImuReading | None = None
         self._imu_ref_epoch: int | None = None
@@ -136,6 +140,9 @@ class Esp32Interface:
         self._last_odom_esp_us: int | None = None
 
         self._latest_lidar: PointCloud | None = None
+
+        self._pending_motion: tuple[float, float] | None = None
+        self._last_sent_motion: tuple[float, float] | None = None
 
     @classmethod
     def from_port(
@@ -176,10 +183,13 @@ class Esp32Interface:
         with self._lock:
             self._healthy = False
             self._last_error = None
+            self._last_motion_error = None
             self._latest_imu = None
             self._latest_odom = None
             self._latest_lidar = None
             self._last_odom_esp_us = None
+            self._pending_motion = None
+            self._last_sent_motion = None
 
         try:
             self._client.connect()
@@ -209,8 +219,10 @@ class Esp32Interface:
         finally:
             with self._lock:
                 self._healthy = False
+                self._pending_motion = None
+                self._last_sent_motion = None
 
-    def __enter__(self) -> Self:
+    def __enter__(self) -> Esp32Interface:
         self.start()
         return self
 
@@ -230,6 +242,11 @@ class Esp32Interface:
     def last_error(self) -> str | None:
         with self._lock:
             return self._last_error
+
+    @property
+    def last_motion_error(self) -> str | None:
+        with self._lock:
+            return self._last_motion_error
 
     @property
     def odom_reset_epoch(self) -> int | None:
@@ -283,6 +300,40 @@ class Esp32Interface:
         if cloud is None or not self._is_fresh(cloud.timestamp):
             return None
         return cloud
+
+    # ------------------------------------------------------------------
+    # Non-blocking locomotion sink (for SystemCoordinator)
+    # ------------------------------------------------------------------
+
+    def send_motion_command(self, cmd: MotionCommand) -> None:
+        """Non-blocking locomotion_sink for SystemCoordinator (latest-wins).
+
+        Forwards (forward_m_s, turn_rad_s) to ESP32 locomotion/set_motion on the
+        background worker thread whenever velocity changes or returns to zero.
+        """
+        if self._stop.is_set() or not self.is_healthy:
+            return
+        fwd = float(cmd.forward_m_s)
+        yaw = float(cmd.turn_rad_s)
+        if not (math.isfinite(fwd) and math.isfinite(yaw)):
+            return
+        with self._lock:
+            ref = (
+                self._pending_motion
+                if self._pending_motion is not None
+                else self._last_sent_motion
+            )
+            if ref is not None:
+                same_vals = (
+                    abs(fwd - ref[0]) <= _MOTION_EPS
+                    and abs(yaw - ref[1]) <= _MOTION_EPS
+                )
+                is_exact_zero_transition = (
+                    fwd == 0.0 and yaw == 0.0 and (ref[0] != 0.0 or ref[1] != 0.0)
+                )
+                if same_vals and not is_exact_zero_transition:
+                    return
+            self._pending_motion = (fwd, yaw)
 
     # ------------------------------------------------------------------
     # Serialized command requests
@@ -355,18 +406,13 @@ class Esp32Interface:
         timeout_s: float = 20.0,
         request_timeout_s: float = 2.0,
     ) -> tuple[bool, str]:
-        """Move smoothly to standing stance (operator must support robot first).
-
-        When wait=True and the command starts a new prepare operation, blocks on
-        the caller thread (without stalling background sensor polling) until the
-        ESP32 reports OP_COMPLETED in async locomotion status.
-        """
+        """Move smoothly to standing stance (operator must support robot first)."""
         pending = self._send_command(
             "locomotion", "prepare", {}, timeout_s=request_timeout_s
         )
         if not pending.accepted:
             return (False, pending.code)
-        if not wait or pending.code.startswith("ALREADY_"):
+        if not wait or "ALREADY_" in pending.code:
             return (True, pending.code)
         if pending.request_id is None:
             return (False, "MISSING_REQUEST_ID")
@@ -381,8 +427,85 @@ class Esp32Interface:
         )
         return (pending.accepted, pending.code)
 
+    def request_set_motion(
+        self,
+        forward_m_s: float,
+        yaw_rate_rad_s: float,
+        timeout_s: float = 2.0,
+    ) -> tuple[bool, str]:
+        """Send one synchronous locomotion/set_motion command via the worker thread."""
+        fwd = _to_finite_float(forward_m_s)
+        yaw = _to_finite_float(yaw_rate_rad_s)
+        if fwd is None or yaw is None:
+            return (False, "INVALID_ARGUMENT")
+        with self._lock:
+            self._pending_motion = None
+        pending = self._send_command(
+            "locomotion",
+            "set_motion",
+            {"forward_m_s": fwd, "yaw_rate_rad_s": yaw},
+            timeout_s=timeout_s,
+        )
+        if pending.accepted:
+            with self._lock:
+                self._last_sent_motion = (fwd, yaw)
+                self._last_motion_error = None
+        return (pending.accepted, pending.code)
+
+    def request_set_posture(
+        self,
+        height_m: float,
+        roll_rad: float,
+        pitch_rad: float,
+        timeout_s: float = 2.0,
+    ) -> tuple[bool, str]:
+        """Send one synchronous locomotion/set_posture command (absolute height_m)."""
+        h = _to_finite_float(height_m)
+        r = _to_finite_float(roll_rad)
+        p = _to_finite_float(pitch_rad)
+        if h is None or r is None or p is None:
+            return (False, "INVALID_ARGUMENT")
+        pending = self._send_command(
+            "locomotion",
+            "set_posture",
+            {"height_m": h, "roll_rad": r, "pitch_rad": p},
+            timeout_s=timeout_s,
+        )
+        return (pending.accepted, pending.code)
+
+    def request_start(self, timeout_s: float = 2.0) -> tuple[bool, str]:
+        """Enable walking with the latest motion request (requires floor confirmed)."""
+        pending = self._send_command("locomotion", "start", {}, timeout_s=timeout_s)
+        return (pending.accepted, pending.code)
+
+    def request_stop(
+        self,
+        wait: bool = True,
+        timeout_s: float = 15.0,
+        request_timeout_s: float = 2.0,
+    ) -> tuple[bool, str]:
+        """Land and restore nominal stance; a new request_start() is required afterwards."""
+        with self._lock:
+            self._pending_motion = None
+            self._last_sent_motion = None
+        pending = self._send_command(
+            "locomotion", "stop", {}, timeout_s=request_timeout_s
+        )
+        if not pending.accepted:
+            return (False, pending.code)
+        if not wait or "ALREADY_" in pending.code:
+            return (True, pending.code)
+        if pending.request_id is None:
+            return (False, "MISSING_REQUEST_ID")
+        return self._wait_for_operation_completion(
+            "stop", pending.request_id, timeout_s=timeout_s
+        )
+
     def request_disable_pwm(self, timeout_s: float = 2.0) -> tuple[bool, str]:
         """Disable servo PWM hold (operator must support robot first)."""
+        with self._lock:
+            self._pending_motion = None
+            self._last_sent_motion = None
         pending = self._send_command(
             "locomotion", "disable_pwm", {}, timeout_s=timeout_s
         )
@@ -441,16 +564,41 @@ class Esp32Interface:
             ):
                 with self._lock:
                     self._latest_odom = None
+                    self._pending_motion = None
+                    self._last_sent_motion = None
 
             cmd.accepted = accepted
             cmd.code = code
             cmd.done.set()
+
+    def _flush_pending_motion(self) -> None:
+        with self._lock:
+            pending = self._pending_motion
+            self._pending_motion = None
+        if pending is None:
+            return
+        fwd, yaw = pending
+        reply = self._client.request(
+            "locomotion",
+            "set_motion",
+            {"forward_m_s": fwd, "yaw_rate_rad_s": yaw},
+        )
+        if reply.get("accepted"):
+            with self._lock:
+                self._last_sent_motion = (fwd, yaw)
+                self._last_motion_error = None
+        else:
+            code = str(reply.get("code", "UNKNOWN"))
+            with self._lock:
+                self._last_motion_error = code
 
     def _poll_loop(self) -> None:
         try:
             while not self._stop.is_set():
                 t_start = self._clock()
                 self._drain_commands()
+                if not self._stop.is_set():
+                    self._flush_pending_motion()
                 if self.config.enable_imu and not self._stop.is_set():
                     self._poll_imu()
                 if self.config.enable_odometry and not self._stop.is_set():

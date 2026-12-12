@@ -2,10 +2,10 @@
 
 ## What They Do
 
-These two classes stream live `TelemetryPacket` snapshots (from `rpi/contracts.py`) from the Raspberry Pi to a PC over UDP:
+These two classes stream live `TelemetryPacket` snapshots (from `rpi/contracts.py` on RPi and `pc/telemetry_contracts.py` on PC) from the Raspberry Pi to a PC over UDP:
 
-* **`RPiWifiSender` (`rpi/rpi_pc_comm/rpi_wifi_sender.py`):** Runs on the RPi. Serializes `TelemetryPacket` objects into compact JSON and sends them over non-blocking UDP without slowing down the robot's control loop.
-* **`PCWifiReceiver` (`pc/pc_wifi_receiver.py`):** Runs on the PC. Listens for UDP packets, drains any backlog so the display never lags behind, validates incoming data, and returns the newest valid `TelemetryPacket` (or `None` if nothing arrived within the timeout).
+* **`RPiWifiSender` (`rpi/pc_comm/telemetry_sender.py`):** Runs on the RPi. Serializes `TelemetryPacket` objects into compact JSON and sends them over non-blocking UDP without slowing down the robot's control loop.
+* **`PCWifiReceiver` (`pc/telemetry_receiver.py`):** Runs on the PC. Listens for UDP packets, drains any backlog so the display never lags behind, validates incoming data, and returns the newest valid `TelemetryPacket` (or `None` if nothing arrived within the timeout).
 
 ---
 
@@ -33,7 +33,7 @@ Configuration dataclass passed to `RPiWifiSender(config)`.
 ```python
 import time
 from rpi.contracts import NavState, PointCloud, TelemetryPacket
-from rpi.rpi_pc_comm.rpi_wifi_sender import RPiWifiSender, SenderConfig
+from rpi.pc_comm.telemetry_sender import RPiWifiSender, SenderConfig
 
 sender = RPiWifiSender(SenderConfig(pc_ip="192.168.1.50", port=5005))
 sender.connect()
@@ -75,7 +75,7 @@ Optional configuration dataclass passed to `PCWifiReceiver(config)`.
 ### Minimal PC Example
 
 ```python
-from pc.pc_wifi_receiver import PCWifiReceiver, ReceiverConfig
+from pc.telemetry_receiver import PCWifiReceiver, ReceiverConfig
 
 receiver = PCWifiReceiver(ReceiverConfig(port=5005))
 receiver.start()

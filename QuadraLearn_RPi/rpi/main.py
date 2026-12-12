@@ -6,7 +6,7 @@ avoidance algorithm 1 with telemetry:
 python -m rpi.main --pc-ip <PC-IP> --telemetry-port 5005
 
 avoidance algorithm 1 with ESP32 odometry/IMU and telemetry:
-python -m rpi.main --pc-ip <PC-IP> --telemetry-port 5005 --esp32-port /dev/ttyUSB0 --avoidance-phase 1 --odometry-shifting
+python -m rpi.main --pc-ip <PC-IP> --telemetry-port 5005 --esp32-port /dev/serial0 --avoidance-phase 1 --odometry-shifting
 
 avoidance algorithm 1 with teleop with telemetry:
 python -m rpi.main --pc-ip <PC-IP> --telemetry-port 5005 --initial-mode teleop --teleop-port 5006
@@ -32,9 +32,12 @@ try:
     )
     from rpi.esp32_comm.esp32_interface import Esp32Interface
     from rpi.navigation import AutonomousNavigator, NavigationConfig
+    from rpi.pc_comm.telemetry_sender import RPiWifiSender, SenderConfig
     from rpi.pc_comm.teleop_receiver import RPiTeleopReceiver, TeleopReceiverConfig
-    from rpi.pc_comm.wifi_sender import RPiWifiSender, SenderConfig
-    from rpi.point_memory.obstacle_memory import ObstacleMemory, ObstacleMemoryConfig
+    from rpi.point_memory.point_cloud_memory import (
+        ObstacleMemory,
+        ObstacleMemoryConfig,
+    )
 except ImportError:
     from contracts import (  # pyright: ignore[reportMissingImports]
         SystemState,
@@ -55,15 +58,15 @@ except ImportError:
         AutonomousNavigator,
         NavigationConfig,
     )
+    from pc_comm.telemetry_sender import (  # pyright: ignore[reportMissingImports]
+        RPiWifiSender,
+        SenderConfig,
+    )
     from pc_comm.teleop_receiver import (  # pyright: ignore[reportMissingImports]
         RPiTeleopReceiver,
         TeleopReceiverConfig,
     )
-    from pc_comm.wifi_sender import (  # pyright: ignore[reportMissingImports]
-        RPiWifiSender,
-        SenderConfig,
-    )
-    from point_memory.obstacle_memory import (  # pyright: ignore[reportMissingImports]
+    from point_memory.point_cloud_memory import (  # pyright: ignore[reportMissingImports]
         ObstacleMemory,
         ObstacleMemoryConfig,
     )
@@ -137,8 +140,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--esp32-port",
         type=str,
+        nargs="?",
+        const="/dev/serial0",
         default=None,
-        help="ESP32 USB-to-UART serial port (e.g. /dev/ttyUSB0); omit to disable.",
+        help=(
+            "Enable ESP32 GPIO UART serial port (default: /dev/serial0 if flag is "
+            "given without a value; alternatives: /dev/ttyAMA0 or /dev/ttyUSB0 "
+            "for USB-to-UART; omit to disable)."
+        ),
     )
     args = parser.parse_args(argv)
 

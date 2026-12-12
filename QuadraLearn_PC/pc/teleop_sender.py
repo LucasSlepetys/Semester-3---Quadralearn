@@ -15,7 +15,7 @@ import threading
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Self
 
 __all__ = [
     "ALLOWED_TELEOP_KEYS",
@@ -32,15 +32,6 @@ ALLOWED_TELEOP_KEYS: frozenset[str] = frozenset(
         "s",  # backward
         "a",  # turn left (CCW)
         "d",  # turn right (CW)
-        "q",  # sideways left
-        "e",  # sideways right
-        "i",  # pitch up
-        "k",  # pitch down
-        "j",  # roll left
-        "l",  # roll right
-        "r",  # height up
-        "f",  # height down
-        "c",  # reset posture to neutral
     }
 )
 
@@ -124,7 +115,7 @@ class PCTeleopSender:
             except OSError:
                 pass
 
-    def __enter__(self) -> PCTeleopSender:
+    def __enter__(self) -> Self:
         self.connect()
         return self
 

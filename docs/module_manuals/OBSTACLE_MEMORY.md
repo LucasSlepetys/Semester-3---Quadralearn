@@ -58,7 +58,7 @@ Clears all stored obstacle and boundary points and resets internal odometry/came
 
 ```python
 import time
-from rpi.point_memory.obstacle_memory import ObstacleMemory, ObstacleMemoryConfig
+from rpi.point_memory.point_cloud_memory import ObstacleMemory, ObstacleMemoryConfig
 
 # 1. Initialize (use defaults, or pass a custom ObstacleMemoryConfig)
 memory = ObstacleMemory(

@@ -21,7 +21,6 @@ __all__ = [
     "TaskAction",
     "TaskRequest",
     "TelemetryPacket",
-    "TeleopMotionCommand",
 ]
 
 
@@ -263,21 +262,6 @@ class TelemetryPacket:
     motion_command: MotionCommand | None = None
     nav_state: NavState | None = None
     goal: GoalObservation | None = None
-
-
-@dataclass(frozen=True)
-class TeleopMotionCommand(MotionCommand):
-    """Extended planar velocity and body-posture command for manual teleoperation."""
-
-    lateral_m_s: float = 0.0
-    roll_rad: float = 0.0
-    pitch_rad: float = 0.0
-    height_offset_m: float = 0.0
-
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        for name in ("lateral_m_s", "roll_rad", "pitch_rad", "height_offset_m"):
-            object.__setattr__(self, name, _to_finite_float(getattr(self, name), name))
 
 
 class SystemState(Enum):

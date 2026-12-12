@@ -4,20 +4,15 @@
 
 These two classes stream held keyboard inputs from a PC to the Raspberry Pi over UDP for manual teleoperation:
 
-* **`PCTeleopSender` (`pc/pc_teleop_sender.py`):** Runs on the PC. Filters keyboard keys to the allowed teleop set and sends held-key snapshots over non-blocking UDP. Also includes a runnable CLI for live keyboard driving.
-* **`RPiTeleopReceiver` (`rpi/rpi_pc_comm/rpi_teleop_receiver.py`):** Runs on the RPi. Listens for UDP teleop packets without blocking, drains any queued backlog, validates incoming data, and returns only the newest valid set of held keys.
+* **`PCTeleopSender` (`pc/teleop_sender.py`):** Runs on the PC. Filters keyboard keys to the allowed teleop set and sends held-key snapshots over non-blocking UDP. Also includes a runnable CLI for live keyboard driving.
+* **`RPiTeleopReceiver` (`rpi/pc_comm/teleop_receiver.py`):** Runs on the RPi. Listens for UDP teleop packets without blocking, drains any queued backlog, validates incoming data, and returns only the newest valid set of held keys.
 
 ## Allowed Keys (`ALLOWED_TELEOP_KEYS`)
 
 | Group | Keys | Action |
 | :--- | :--- | :--- |
-| **Motion** | `w` / `s` | Forward / backward |
+| **Motion (2-DOF)** | `w` / `s` | Forward / backward |
 | | `a` / `d` | Turn left (CCW) / turn right (CW) |
-| | `q` / `e` | Sideways left / sideways right |
-| **Posture** | `i` / `k` | Pitch up / pitch down |
-| | `j` / `l` | Roll left / roll right |
-| | `r` / `f` | Body height up / down |
-| | `c` | Reset posture to neutral |
 
 ---
 
@@ -46,14 +41,14 @@ Supports `with PCTeleopSender(config) as sender:` context-manager usage.
 ### CLI Usage (Interactive Keyboard Driving)
 
 ```bash
-python -m pc.pc_teleop_sender --rpi-ip 192.168.1.42 --port 5006 --hz 20
+python -m pc.teleop_sender --rpi-ip 192.168.1.42 --port 5006 --hz 20
 ```
 *(Press `Esc` or `Ctrl+C` to stop. Requires `pynput` installed on the PC.)*
 
 ### Minimal PC Python Example
 
 ```python
-from pc.pc_teleop_sender import PCTeleopSender, TeleopSenderConfig
+from pc.teleop_sender import PCTeleopSender, TeleopSenderConfig
 
 config = TeleopSenderConfig(rpi_ip="192.168.1.42", port=5006)
 
@@ -91,7 +86,7 @@ Supports `with RPiTeleopReceiver(config) as receiver:` context-manager usage.
 
 ```python
 import time
-from rpi.rpi_pc_comm.rpi_teleop_receiver import (
+from rpi.pc_comm.teleop_receiver import (
     RPiTeleopReceiver,
     TeleopReceiverConfig,
 )

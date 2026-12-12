@@ -14,7 +14,6 @@ from rpi.contracts import (
     PointTag,
     SystemState,
     TaskRequest,
-    TeleopMotionCommand,
 )
 from rpi.coordinator.tasks import (
     AutonomousSearchTask,
@@ -26,7 +25,7 @@ from rpi.coordinator.tasks import (
     TaskOutcome,
 )
 from rpi.navigation import AutonomousNavigator, NavigationConfig
-from rpi.point_memory.obstacle_memory import ObstacleMemory, ObstacleMemoryConfig
+from rpi.point_memory.point_cloud_memory import ObstacleMemory, ObstacleMemoryConfig
 
 
 def _make_sensors(
@@ -163,61 +162,71 @@ class TestManualGoalTask(unittest.TestCase):
         self.assertEqual(res.command.forward_m_s, 0.0)
         self.assertEqual(res.command.turn_rad_s, 0.0)
 
-    def test_open_loop_forward_backward_turns_and_combined(self) -> None:
-        cfg = ManualGoalConfig(
-            default_speed_m_s=0.05,
-            default_turn_rad_s=0.25,
-            max_speed_m_s=0.10,
-            max_turn_rad_s=0.50,
-        )
-        task = ManualGoalTask(cfg)
+    def test_esp32_aligned_velocity_defaults(self) -> None:
+        nav_cfg = NavigationConfig()
+        self.assertAlmostEqual(nav_cfg.max_forward_m_s, 0.015)
+        self.assertAlmostEqual(nav_cfg.max_turn_rad_s, 0.060)
 
-        # Forward 0.20 m at default 0.05 m/s -> 4.0 s.
+        goal_cfg = ManualGoalConfig()
+        self.assertAlmostEqual(goal_cfg.default_speed_m_s, 0.015)
+        self.assertAlmostEqual(goal_cfg.default_turn_rad_s, 0.060)
+        self.assertAlmostEqual(goal_cfg.max_speed_m_s, 0.016)
+        self.assertAlmostEqual(goal_cfg.max_turn_rad_s, 0.065)
+
+        teleop_cfg = ManualTeleopConfig()
+        self.assertAlmostEqual(teleop_cfg.max_forward_m_s, 0.015)
+        self.assertAlmostEqual(teleop_cfg.max_turn_rad_s, 0.060)
+        self.assertAlmostEqual(teleop_cfg.deadman_timeout_s, 0.40)
+
+    def test_open_loop_forward_backward_turns_and_combined(self) -> None:
+        task = ManualGoalTask()
+
+        # Forward 0.015 m at default 0.015 m/s -> 1.0 s.
         req_fwd = TaskRequest.start(
-            SystemState.MANUAL_GOAL, distance_m=0.20, use_odometry=False
+            SystemState.MANUAL_GOAL, distance_m=0.015, use_odometry=False
         )
         task.enter(req_fwd, _make_sensors(10.0))
-        res_mid = task.step(_make_sensors(12.0))
+        res_mid = task.step(_make_sensors(10.5))
         self.assertEqual(res_mid.outcome, TaskOutcome.RUNNING)
-        self.assertAlmostEqual(res_mid.command.forward_m_s, 0.05)
+        self.assertAlmostEqual(res_mid.command.forward_m_s, 0.015)
         self.assertAlmostEqual(res_mid.command.turn_rad_s, 0.0)
         self.assertEqual(res_mid.command.source, "MANUAL")
 
-        res_done = task.step(_make_sensors(14.0))
+        res_done = task.step(_make_sensors(11.0))
         self.assertEqual(res_done.outcome, TaskOutcome.COMPLETED)
         self.assertEqual(res_done.command.forward_m_s, 0.0)
 
-        # Backward -0.10 m with requested speed 0.50 m/s clamped to max 0.10 m/s -> 1.0 s.
+        # Backward -0.016 m with requested speed 0.50 m/s clamped to max 0.016 m/s -> 1.0 s.
         req_back = TaskRequest.start(
             SystemState.MANUAL_GOAL,
-            distance_m=-0.10,
+            distance_m=-0.016,
             speed_m_s=0.50,
             use_odometry=False,
         )
         task.enter(req_back, _make_sensors(20.0))
         res_b = task.step(_make_sensors(20.5))
         self.assertEqual(res_b.outcome, TaskOutcome.RUNNING)
-        self.assertAlmostEqual(res_b.command.forward_m_s, -0.10)
+        self.assertAlmostEqual(res_b.command.forward_m_s, -0.016)
         self.assertEqual(task.step(_make_sensors(21.0)).outcome, TaskOutcome.COMPLETED)
 
-        # Combined: distance takes 1.0 s (0.05 m @ 0.05 m/s), CW turn takes 2.0 s (-0.50 rad @ 0.25 rad/s).
+        # Combined: distance takes 1.0 s (0.015 m @ 0.015 m/s), CW turn takes 2.0 s (-0.12 rad @ 0.060 rad/s).
         req_comb = TaskRequest.start(
             SystemState.MANUAL_GOAL,
-            distance_m=0.05,
-            angle_rad=-0.50,
+            distance_m=0.015,
+            angle_rad=-0.12,
             use_odometry=False,
         )
         task.enter(req_comb, _make_sensors(30.0))
         res1 = task.step(_make_sensors(30.5))
         self.assertEqual(res1.outcome, TaskOutcome.RUNNING)
-        self.assertAlmostEqual(res1.command.forward_m_s, 0.05)
-        self.assertAlmostEqual(res1.command.turn_rad_s, -0.25)
+        self.assertAlmostEqual(res1.command.forward_m_s, 0.015)
+        self.assertAlmostEqual(res1.command.turn_rad_s, -0.060)
 
         # After 1.2 s: distance axis is zeroed, turn continues.
         res2 = task.step(_make_sensors(31.2))
         self.assertEqual(res2.outcome, TaskOutcome.RUNNING)
         self.assertAlmostEqual(res2.command.forward_m_s, 0.0)
-        self.assertAlmostEqual(res2.command.turn_rad_s, -0.25)
+        self.assertAlmostEqual(res2.command.turn_rad_s, -0.060)
 
         # After 2.0 s: completed.
         res3 = task.step(_make_sensors(32.0))
@@ -293,109 +302,71 @@ class TestManualTeleopTask(unittest.TestCase):
         self.assertEqual(rx.start_calls, 1)
 
         cases = [
-            (["w"], (cfg.max_forward_m_s, 0.0, 0.0)),
-            (["s"], (-cfg.max_forward_m_s, 0.0, 0.0)),
-            (["a"], (0.0, cfg.max_turn_rad_s, 0.0)),
-            (["d"], (0.0, -cfg.max_turn_rad_s, 0.0)),
-            (["q"], (0.0, 0.0, cfg.max_lateral_m_s)),
-            (["e"], (0.0, 0.0, -cfg.max_lateral_m_s)),
-            (["w", "a"], (cfg.max_forward_m_s, cfg.max_turn_rad_s, 0.0)),
-            (["a", "d"], (0.0, 0.0, 0.0)),
-            (["w", "s"], (0.0, 0.0, 0.0)),
-            (["q", "e"], (0.0, 0.0, 0.0)),
-            (["w", "a", "d"], (cfg.max_forward_m_s, 0.0, 0.0)),
+            (["w"], (cfg.max_forward_m_s, 0.0)),
+            (["s"], (-cfg.max_forward_m_s, 0.0)),
+            (["a"], (0.0, cfg.max_turn_rad_s)),
+            (["d"], (0.0, -cfg.max_turn_rad_s)),
+            (["w", "a"], (cfg.max_forward_m_s, cfg.max_turn_rad_s)),
+            (["a", "d"], (0.0, 0.0)),
+            (["w", "s"], (0.0, 0.0)),
+            (["w", "a", "d"], (cfg.max_forward_m_s, 0.0)),
+            (["q", "e", "i", "k", "j", "l", "r", "f", "c"], (0.0, 0.0)),
         ]
         t_now = 1.0
-        for keys, (exp_fwd, exp_turn, exp_lat) in cases:
+        for keys, (exp_fwd, exp_turn) in cases:
             t_now += 0.05
             rx.push(keys)
             res = task.step(_make_sensors(t_now))
             self.assertEqual(res.outcome, TaskOutcome.RUNNING)
-            self.assertIsInstance(res.command, TeleopMotionCommand)
-            assert isinstance(res.command, TeleopMotionCommand)
+            self.assertIs(type(res.command), MotionCommand)
             self.assertAlmostEqual(res.command.forward_m_s, exp_fwd)
             self.assertAlmostEqual(res.command.turn_rad_s, exp_turn)
-            self.assertAlmostEqual(res.command.lateral_m_s, exp_lat)
             self.assertEqual(res.command.source, "MANUAL")
 
         task.exit()
         self.assertFalse(rx.started)
         self.assertEqual(rx.close_calls, 1)
 
-    def test_posture_integration_latching_clamping_reset_and_deadman(self) -> None:
+    def test_deadman_timeout_key_release_and_exit_reset(self) -> None:
         rx = _FakeTeleopReceiver()
-        cfg = ManualTeleopConfig(
-            pitch_rate_rad_s=0.25,
-            max_pitch_rad=0.20,
-            roll_rate_rad_s=0.25,
-            max_roll_rad=0.20,
-            height_rate_m_s=0.04,
-            max_height_offset_m=0.03,
-            deadman_timeout_s=0.40,
-        )
+        cfg = ManualTeleopConfig(deadman_timeout_s=0.40)
         task = ManualTeleopTask(receiver=rx, config=cfg)  # type: ignore[arg-type]
         task.enter(TaskRequest.start(SystemState.MANUAL_TELEOP), _make_sensors(0.0))
 
         # Before any packet arrives at t=0.0, dead-man must keep velocities 0.0.
         r0 = task.step(_make_sensors(0.0))
-        self.assertIsInstance(r0.command, TeleopMotionCommand)
-        assert isinstance(r0.command, TeleopMotionCommand)
+        self.assertIs(type(r0.command), MotionCommand)
         self.assertEqual(r0.command.forward_m_s, 0.0)
+        self.assertEqual(r0.command.turn_rad_s, 0.0)
 
-        # Hold i + j + r + w for dt=0.2 s.
-        rx.push(["i", "j", "r", "w"])
+        # Hold w + a -> forward + CCW turn.
+        rx.push(["w", "a"])
         r1 = task.step(_make_sensors(0.2))
-        assert isinstance(r1.command, TeleopMotionCommand)
+        self.assertIs(type(r1.command), MotionCommand)
         self.assertAlmostEqual(r1.command.forward_m_s, cfg.max_forward_m_s)
-        self.assertAlmostEqual(r1.command.pitch_rad, 0.05)
-        self.assertAlmostEqual(r1.command.roll_rad, 0.05)
-        self.assertAlmostEqual(r1.command.height_offset_m, 0.008)
+        self.assertAlmostEqual(r1.command.turn_rad_s, cfg.max_turn_rad_s)
 
-        # Release all keys -> velocities zero, posture latches.
+        # Release all keys -> immediate zero velocity.
         rx.push([])
         r2 = task.step(_make_sensors(0.3))
-        assert isinstance(r2.command, TeleopMotionCommand)
+        self.assertIs(type(r2.command), MotionCommand)
         self.assertEqual(r2.command.forward_m_s, 0.0)
-        self.assertAlmostEqual(r2.command.pitch_rad, 0.05)
-        self.assertAlmostEqual(r2.command.roll_rad, 0.05)
-        self.assertAlmostEqual(r2.command.height_offset_m, 0.008)
+        self.assertEqual(r2.command.turn_rad_s, 0.0)
 
-        # Hold i + k + l + f heavily to verify saturation clamp.
-        rx.push(["i", "l", "f"])
-        r3 = task.step(_make_sensors(0.5))
-        assert isinstance(r3.command, TeleopMotionCommand)
-        rx.push(["i", "l", "f"])
-        r4 = task.step(_make_sensors(2.0))
-        assert isinstance(r4.command, TeleopMotionCommand)
-        self.assertAlmostEqual(r4.command.pitch_rad, cfg.max_pitch_rad)
-        self.assertAlmostEqual(r4.command.roll_rad, -cfg.max_roll_rad)
-        self.assertAlmostEqual(r4.command.height_offset_m, -cfg.max_height_offset_m)
-
-        # Dead-man timeout (> 0.40 s without packet): velocity zeros, posture holds.
+        # Dead-man timeout (> 0.40 s without packet): velocity zeros cleanly.
         rx.push(["w"])
-        r_active = task.step(_make_sensors(2.1))
+        r_active = task.step(_make_sensors(1.0))
         self.assertAlmostEqual(r_active.command.forward_m_s, cfg.max_forward_m_s)
 
-        r_stale = task.step(_make_sensors(2.6))
-        assert isinstance(r_stale.command, TeleopMotionCommand)
+        r_stale = task.step(_make_sensors(1.5))
+        self.assertIs(type(r_stale.command), MotionCommand)
         self.assertEqual(r_stale.command.forward_m_s, 0.0)
-        self.assertAlmostEqual(r_stale.command.pitch_rad, cfg.max_pitch_rad)
+        self.assertEqual(r_stale.command.turn_rad_s, 0.0)
 
-        # Key 'c' resets posture immediately to neutral.
-        rx.push(["c"])
-        r_reset = task.step(_make_sensors(2.7))
-        assert isinstance(r_reset.command, TeleopMotionCommand)
-        self.assertEqual(r_reset.command.pitch_rad, 0.0)
-        self.assertEqual(r_reset.command.roll_rad, 0.0)
-        self.assertEqual(r_reset.command.height_offset_m, 0.0)
-
-        # Re-accumulate posture then confirm exit() resets posture to 0.0.
-        rx.push(["i"])
-        task.step(_make_sensors(2.9))
+        # Exit clears cached keys and closes receiver.
         task.exit()
-        self.assertEqual(task._pitch_rad, 0.0)
-        self.assertEqual(task._roll_rad, 0.0)
-        self.assertEqual(task._height_offset_m, 0.0)
+        self.assertFalse(rx.started)
+        self.assertEqual(rx.close_calls, 1)
 
 
 if __name__ == "__main__":

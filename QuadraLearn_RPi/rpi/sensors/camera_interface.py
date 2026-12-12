@@ -3,12 +3,13 @@ from __future__ import annotations
 import math
 import threading
 import time
-from typing import Callable, List, Optional, Tuple
+from collections.abc import Callable
+from typing import List, Optional, Tuple
 
 import cv2
-import cv2.aruco as aruco
 import numpy as np
-from picamera2 import Picamera2
+from cv2 import aruco
+from picamera2 import Picamera2  # type: ignore
 
 try:
     from ..contracts import GoalObservation, PointCloud, PointTag
@@ -162,10 +163,13 @@ class CameraInterface:
         if self._thread is not None and self._thread.is_alive():
             return
         self._picam2 = Picamera2()
-        cfg = self._picam2.create_video_configuration(
+        picam2 = self._picam2
+        assert picam2 is not None
+        cfg = picam2.create_video_configuration(
             main={"size": (640, 480), "format": "RGB888"},
             sensor={"output_size": (1640, 1232)},
         )
+        assert self._picam2 is not None
         self._picam2.configure(cfg)
         self._picam2.start()
         time.sleep(0.5)

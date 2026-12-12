@@ -27,8 +27,8 @@ Constructed with `SystemCoordinator(tasks, telemetry_sender=None, locomotion_sin
 | :--- | :--- |
 | `SensorSnapshot` | Single-tick input bundle passed to `coordinator.step()`: `t_now`, `camera_cloud`, `goal_obs`, plus optional `lidar_cloud` and `odom_pose`. |
 | `AutonomousSearchTask(memory, navigator)` | Runs `ObstacleMemory` and `AutonomousNavigator` until the goal is reached, stopped, or faulted. |
-| `ManualGoalTask(config=None)` | Executes finite distance/turn goals (open-loop or odometry-based via `ManualGoalConfig`) and returns to `IDLE` upon completion. |
-| `ManualTeleopTask(receiver, config=None)` | Runs non-blocking PC keyboard teleoperation via `RPiTeleopReceiver` and `ManualTeleopConfig` until stopped. |
+| `ManualGoalTask(config=None)` | Executes finite distance/turn goals (open-loop or odometry-based via `ManualGoalConfig`, defaulting to `0.015 m/s` / `0.060 rad/s`, capped at `0.016 m/s` / `0.065 rad/s`) and returns to `IDLE` upon completion. |
+| `ManualTeleopTask(receiver, config=None)` | Runs non-blocking 2-DOF (`W`/`S`/`A`/`D`) PC keyboard teleoperation via `RPiTeleopReceiver` and `ManualTeleopConfig` (default `0.015 m/s` / `0.060 rad/s`, `0.40 s` dead-man timeout) until stopped. |
 | `BaseTask` | Abstract base class (`enter`, `step`, `exit`) for adding custom task modes. |
 
 ## Minimal Usage Example
@@ -44,10 +44,10 @@ from rpi.coordinator import (
     SystemCoordinator,
 )
 from rpi.navigation import AutonomousNavigator
-from rpi.point_memory.obstacle_memory import ObstacleMemory
-from rpi.rpi_pc_comm.rpi_teleop_receiver import RPiTeleopReceiver
-from rpi.rpi_pc_comm.rpi_wifi_sender import RPiWifiSender, SenderConfig
-from rpi.sensor_interfaces.camera_interface import CameraInterface
+from rpi.point_memory.point_cloud_memory import ObstacleMemory
+from rpi.pc_comm.teleop_receiver import RPiTeleopReceiver
+from rpi.pc_comm.telemetry_sender import RPiWifiSender, SenderConfig
+from rpi.sensors.camera_interface import CameraInterface
 
 # 1. Create hardware interfaces and task handlers
 cam = CameraInterface()

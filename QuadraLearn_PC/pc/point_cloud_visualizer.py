@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 try:
-    from .wire_contracts import (
+    from .telemetry_contracts import (
         GoalObservation,
         MotionCommand,
         NavState,
@@ -16,7 +16,7 @@ try:
         TelemetryPacket,
     )
 except ImportError:
-    from pc.wire_contracts import (  # pyright: ignore[reportMissingImports]
+    from pc.telemetry_contracts import (  # pyright: ignore[reportMissingImports]
         GoalObservation,
         MotionCommand,
         NavState,

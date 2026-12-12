@@ -12,9 +12,8 @@ try:
         TaskAction,
         TaskRequest,
         TelemetryPacket,
-        TeleopMotionCommand,
     )
-    from ..pc_comm.wifi_sender import RPiWifiSender
+    from ..pc_comm.telemetry_sender import RPiWifiSender
 except ImportError:
     from rpi.contracts import (  # pyright: ignore[reportMissingImports]
         MotionCommand,
@@ -25,9 +24,8 @@ except ImportError:
         TaskAction,
         TaskRequest,
         TelemetryPacket,
-        TeleopMotionCommand,
     )
-    from rpi.pc_comm.wifi_sender import (  # pyright: ignore[reportMissingImports]
+    from rpi.pc_comm.telemetry_sender import (  # pyright: ignore[reportMissingImports]
         RPiWifiSender,
     )
 
@@ -76,8 +74,8 @@ class SystemCoordinator:
         return self._status
 
     @staticmethod
-    def _zero_command(t_now: float) -> TeleopMotionCommand:
-        return TeleopMotionCommand(timestamp=t_now, source="COORDINATOR")
+    def _zero_command(t_now: float) -> MotionCommand:
+        return MotionCommand(timestamp=t_now, source="COORDINATOR")
 
     def _stop_active_task(self) -> bool:
         if self._state in self._tasks:

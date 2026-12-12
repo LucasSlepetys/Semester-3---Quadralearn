@@ -9,12 +9,12 @@ from typing import Any
 
 import numpy as np
 
-from rpi.contracts import PointCloud, PointTag
+from rpi.contracts import MotionCommand, PointCloud, PointTag
 from rpi.esp32_comm.esp32_interface import (
     Esp32Interface,
     Esp32InterfaceConfig,
 )
-from rpi.point_memory.obstacle_memory import ObstacleMemory, ObstacleMemoryConfig
+from rpi.point_memory.point_cloud_memory import ObstacleMemory, ObstacleMemoryConfig
 
 
 class FakeClock:
@@ -42,6 +42,24 @@ class FakeRobotClient:
         self.prepare_accepted = True
         self.confirm_allowed = True
         self.last_prepare_id: int | None = None
+
+        self.start_reply: tuple[bool, str] = (True, "LOCO_OK")
+        self.stop_reply: tuple[bool, str] = (True, "LOCO_OK")
+        self.set_motion_reply: tuple[bool, str] = (True, "LOCO_OK")
+        self.set_posture_reply: tuple[bool, str] = (True, "LOCO_OK")
+        self.last_stop_id: int | None = None
+        self.stop_requested = threading.Event()
+
+        self.requests: list[tuple[str, str, dict[str, Any]]] = []
+        self.motion_calls: list[dict[str, Any]] = []
+        self._motion_cond = threading.Condition(self._lock)
+
+        self._imu_poll_cond = threading.Condition()
+        self.imu_poll_count = 0
+        self._pause_on_imu = False
+        self._imu_paused = threading.Event()
+        self._imu_resume = threading.Event()
+        self._imu_resume.set()
 
     @staticmethod
     def _make_imu_reply(
@@ -165,13 +183,77 @@ class FakeRobotClient:
                 },
             }
 
+    def set_stop_outcome(
+        self, request_id: int, result: str, code: str = "LOCO_OK"
+    ) -> None:
+        with self._lock:
+            cmd_map = self._status.setdefault("command", {})
+            cmd_map["stop"] = {
+                "latest": {
+                    "request_id": request_id,
+                    "result": result,
+                    "code": code,
+                },
+                "last_finished": {
+                    "request_id": request_id,
+                    "result": result,
+                    "code": code,
+                },
+            }
+
+    def requests_for(
+        self, module: str, command: str
+    ) -> list[tuple[str, str, dict[str, Any]]]:
+        with self._lock:
+            return [
+                (m, c, copy.deepcopy(p))
+                for m, c, p in self.requests
+                if m == module and c == command
+            ]
+
+    def wait_for_motion_count(self, expected: int, timeout_s: float = 1.0) -> bool:
+        with self._motion_cond:
+            return self._motion_cond.wait_for(
+                lambda: len(self.motion_calls) >= expected, timeout=timeout_s
+            )
+
+    def wait_for_imu_polls(self, min_delta: int = 2, timeout_s: float = 1.0) -> bool:
+        with self._imu_poll_cond:
+            target = self.imu_poll_count + min_delta
+            return self._imu_poll_cond.wait_for(
+                lambda: self.imu_poll_count >= target, timeout=timeout_s
+            )
+
+    def pause_next_imu(self, timeout_s: float = 1.0) -> bool:
+        with self._lock:
+            self._imu_paused.clear()
+            self._imu_resume.clear()
+            self._pause_on_imu = True
+        return self._imu_paused.wait(timeout=timeout_s)
+
+    def release_imu_pause(self) -> None:
+        with self._lock:
+            self._pause_on_imu = False
+        self._imu_resume.set()
+
     def connect(self) -> None:
         self.connected = True
 
     def close(self) -> None:
+        self.release_imu_pause()
         self.connected = False
 
     def get_imu(self) -> dict[str, Any]:
+        with self._lock:
+            should_pause = self._pause_on_imu
+            if should_pause:
+                self._pause_on_imu = False
+        if should_pause:
+            self._imu_paused.set()
+            self._imu_resume.wait(timeout=2.0)
+        with self._imu_poll_cond:
+            self.imu_poll_count += 1
+            self._imu_poll_cond.notify_all()
         with self._lock:
             return self._imu_reply
 
@@ -182,10 +264,11 @@ class FakeRobotClient:
     def request(
         self, module: str, command: str, params: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        del params
+        params_copy = copy.deepcopy(params) if params is not None else {}
         with self._lock:
             self._next_id += 1
             req_id = self._next_id
+            self.requests.append((module, command, params_copy))
 
             if module == "odometry" and command == "get_snapshot":
                 return self._odom_reply
@@ -221,6 +304,22 @@ class FakeRobotClient:
                     }
                 self._status["state"] = "STATE_STANDING"
                 return {"id": req_id, "accepted": True, "code": "COMM_OK"}
+            if module == "locomotion" and command == "start":
+                accepted, code = self.start_reply
+                return {"id": req_id, "accepted": accepted, "code": code}
+            if module == "locomotion" and command == "stop":
+                self.last_stop_id = req_id
+                self.stop_requested.set()
+                accepted, code = self.stop_reply
+                return {"id": req_id, "accepted": accepted, "code": code}
+            if module == "locomotion" and command == "set_motion":
+                self.motion_calls.append(params_copy)
+                self._motion_cond.notify_all()
+                accepted, code = self.set_motion_reply
+                return {"id": req_id, "accepted": accepted, "code": code}
+            if module == "locomotion" and command == "set_posture":
+                accepted, code = self.set_posture_reply
+                return {"id": req_id, "accepted": accepted, "code": code}
             if module == "locomotion" and command == "disable_pwm":
                 self._status["state"] = "STATE_IDLE"
                 self._odom_reply = self._make_odom_reply(
@@ -294,7 +393,7 @@ class TestEsp32Interface(unittest.TestCase):
             self.assertAlmostEqual(zeroed.x, 0.0)
             self.assertAlmostEqual(zeroed.y, 0.0)
 
-    def test_obstacle_memory_shifts_with_esp32_odom(self) -> None:
+    def test_point_cloud_memory_shifts_with_esp32_odom(self) -> None:
         fake = FakeRobotClient()
         clock = FakeClock(200.0)
         cfg = Esp32InterfaceConfig(poll_hz=100.0, max_cache_age_s=1.0)
@@ -378,6 +477,310 @@ class TestEsp32Interface(unittest.TestCase):
             self.assertIsNotNone(esp.get_odom())
             self.assertEqual(esp.request_disable_pwm(), (True, "COMM_OK"))
             self.assertIsNone(esp.get_odom())
+
+    def test_request_start_and_stop_lifecycle(self) -> None:
+        fake = FakeRobotClient()
+        clock = FakeClock(400.0)
+        cfg = Esp32InterfaceConfig(
+            poll_hz=200.0, enable_imu=True, enable_odometry=False
+        )
+        esp = Esp32Interface(fake, config=cfg, clock=clock)
+
+        # Calling start/stop before connect returns NOT_CONNECTED without touching client.
+        self.assertEqual(esp.request_start(), (False, "NOT_CONNECTED"))
+        self.assertEqual(esp.request_stop(wait=True), (False, "NOT_CONNECTED"))
+        self.assertEqual(fake.requests, [])
+
+        with esp:
+            # request_start: accepted, already active, and rejected paths.
+            fake.start_reply = (True, "LOCO_OK")
+            self.assertEqual(esp.request_start(), (True, "LOCO_OK"))
+
+            fake.start_reply = (True, "LOCO_ALREADY_ACTIVE")
+            self.assertEqual(esp.request_start(), (True, "LOCO_ALREADY_ACTIVE"))
+
+            fake.start_reply = (False, "LOCO_NOT_READY")
+            self.assertEqual(esp.request_start(), (False, "LOCO_NOT_READY"))
+
+            start_calls = fake.requests_for("locomotion", "start")
+            self.assertEqual(len(start_calls), 3)
+            self.assertTrue(all(params == {} for _, _, params in start_calls))
+
+            # request_stop(wait=True) waits for matching request_id OP_COMPLETED.
+            fake.stop_reply = (True, "LOCO_OK")
+            fake.stop_requested.clear()
+
+            def _complete_stop() -> None:
+                self.assertTrue(fake.stop_requested.wait(timeout=1.0))
+                assert fake.last_stop_id is not None
+                fake.set_stop_outcome(fake.last_stop_id, "OP_COMPLETED", "LOCO_OK")
+
+            completer = threading.Thread(target=_complete_stop, daemon=True)
+            completer.start()
+            ok, code = esp.request_stop(wait=True, timeout_s=1.0)
+            completer.join(timeout=1.0)
+            self.assertEqual((ok, code), (True, "LOCO_OK"))
+
+            # Short-circuit immediately when reply code contains ALREADY_.
+            for already_code in ("LOCO_ALREADY_STOPPED", "LOCO_ALREADY_STOPPING"):
+                with self.subTest(already_code=already_code):
+                    fake.stop_reply = (True, already_code)
+                    self.assertEqual(
+                        esp.request_stop(wait=True, timeout_s=0.01),
+                        (True, already_code),
+                    )
+
+            # OP_FAILED status returns (False, "OP_FAILED:<code_name>").
+            fake.stop_reply = (True, "LOCO_OK")
+            fake.stop_requested.clear()
+
+            def _fail_stop() -> None:
+                self.assertTrue(fake.stop_requested.wait(timeout=1.0))
+                assert fake.last_stop_id is not None
+                fake.set_stop_outcome(fake.last_stop_id, "OP_FAILED", "LOCO_FAULT")
+
+            failer = threading.Thread(target=_fail_stop, daemon=True)
+            failer.start()
+            ok, code = esp.request_stop(wait=True, timeout_s=1.0)
+            failer.join(timeout=1.0)
+            self.assertEqual((ok, code), (False, "OP_FAILED:LOCO_FAULT"))
+
+            stop_calls = fake.requests_for("locomotion", "stop")
+            self.assertEqual(len(stop_calls), 4)
+            self.assertTrue(all(params == {} for _, _, params in stop_calls))
+
+        # After stop(), request_stop() returns NOT_CONNECTED cleanly.
+        self.assertEqual(esp.request_stop(wait=True), (False, "NOT_CONNECTED"))
+
+    def test_request_set_motion_and_set_posture_validation_and_wire_contract(
+        self,
+    ) -> None:
+        fake = FakeRobotClient()
+        clock = FakeClock(500.0)
+        cfg = Esp32InterfaceConfig(
+            poll_hz=200.0, enable_imu=True, enable_odometry=False
+        )
+
+        with Esp32Interface(fake, config=cfg, clock=clock) as esp:
+            # First latch a motion error via a rejected async send_motion_command().
+            fake.set_motion_reply = (False, "LOCO_RATE_LIMIT")
+            esp.send_motion_command(MotionCommand(forward_m_s=0.010, turn_rad_s=0.0))
+            self.assertTrue(fake.wait_for_motion_count(1))
+            self.assertTrue(
+                _wait_until(lambda: esp.last_motion_error == "LOCO_RATE_LIMIT")
+            )
+
+            # Synchronous request_set_motion sends exact wire params and clears last_motion_error.
+            fake.set_motion_reply = (True, "LOCO_OK")
+            ok, code = esp.request_set_motion(0.015, -0.060)
+            self.assertEqual((ok, code), (True, "LOCO_OK"))
+            self.assertIsNone(esp.last_motion_error)
+            motion_calls = fake.requests_for("locomotion", "set_motion")
+            self.assertEqual(
+                motion_calls[-1][2],
+                {"forward_m_s": 0.015, "yaw_rate_rad_s": -0.060},
+            )
+
+            # Synchronous request_set_posture sends exact wire params.
+            fake.set_posture_reply = (True, "LOCO_OK")
+            ok, code = esp.request_set_posture(0.150, 0.02, -0.03)
+            self.assertEqual((ok, code), (True, "LOCO_OK"))
+            posture_calls = fake.requests_for("locomotion", "set_posture")
+            self.assertEqual(len(posture_calls), 1)
+            self.assertEqual(
+                posture_calls[0][2],
+                {"height_m": 0.150, "roll_rad": 0.02, "pitch_rad": -0.03},
+            )
+
+            # Invalid arguments (NaN, +-inf, bool) rejected locally with zero client requests.
+            before_motion = len(fake.requests_for("locomotion", "set_motion"))
+            before_posture = len(fake.requests_for("locomotion", "set_posture"))
+            bad_values: tuple[Any, ...] = (math.nan, math.inf, -math.inf, True, False)
+
+            for bad in bad_values:
+                with self.subTest(method="set_motion", bad=bad):
+                    self.assertEqual(
+                        esp.request_set_motion(bad, 0.0), (False, "INVALID_ARGUMENT")
+                    )
+                    self.assertEqual(
+                        esp.request_set_motion(0.0, bad), (False, "INVALID_ARGUMENT")
+                    )
+                with self.subTest(method="set_posture", bad=bad):
+                    self.assertEqual(
+                        esp.request_set_posture(bad, 0.0, 0.0),
+                        (False, "INVALID_ARGUMENT"),
+                    )
+                    self.assertEqual(
+                        esp.request_set_posture(0.15, bad, 0.0),
+                        (False, "INVALID_ARGUMENT"),
+                    )
+                    self.assertEqual(
+                        esp.request_set_posture(0.15, 0.0, bad),
+                        (False, "INVALID_ARGUMENT"),
+                    )
+
+            self.assertEqual(
+                len(fake.requests_for("locomotion", "set_motion")), before_motion
+            )
+            self.assertEqual(
+                len(fake.requests_for("locomotion", "set_posture")), before_posture
+            )
+
+    def test_send_motion_command_coalescing_dedup_and_exact_zero(self) -> None:
+        fake = FakeRobotClient()
+        self.addCleanup(fake.release_imu_pause)
+        clock = FakeClock(600.0)
+        cfg = Esp32InterfaceConfig(
+            poll_hz=200.0, enable_imu=True, enable_odometry=False
+        )
+
+        with Esp32Interface(fake, config=cfg, clock=clock) as esp:
+            # 1. Latest-wins coalescing while worker is deterministically parked in get_imu().
+            self.assertTrue(fake.pause_next_imu())
+            try:
+                esp.send_motion_command(MotionCommand(forward_m_s=0.005, turn_rad_s=0.0))
+                esp.send_motion_command(
+                    MotionCommand(forward_m_s=0.010, turn_rad_s=0.020)
+                )
+                esp.send_motion_command(
+                    MotionCommand(forward_m_s=0.015, turn_rad_s=-0.060)
+                )
+            finally:
+                fake.release_imu_pause()
+
+            self.assertTrue(fake.wait_for_motion_count(1))
+            self.assertTrue(fake.wait_for_imu_polls(2))
+            self.assertEqual(
+                fake.motion_calls,
+                [{"forward_m_s": 0.015, "yaw_rate_rad_s": -0.060}],
+            )
+
+            # 2. Deduplication within _MOTION_EPS (1e-4): exact repeat & small delta ignored.
+            esp.send_motion_command(MotionCommand(forward_m_s=0.015, turn_rad_s=-0.060))
+            esp.send_motion_command(
+                MotionCommand(forward_m_s=0.015 + 5e-5, turn_rad_s=-0.060 - 5e-5)
+            )
+            self.assertTrue(fake.wait_for_imu_polls(2))
+            self.assertEqual(len(fake.motion_calls), 1)
+
+            # Delta > 1e-4 is NOT deduplicated and flushes promptly.
+            esp.send_motion_command(
+                MotionCommand(forward_m_s=0.015 + 2e-4, turn_rad_s=-0.060)
+            )
+            self.assertTrue(fake.wait_for_motion_count(2))
+            self.assertAlmostEqual(fake.motion_calls[1]["forward_m_s"], 0.015 + 2e-4)
+
+        # 3. Guaranteed exact-zero stop transition from tiny non-zero velocity (< _MOTION_EPS).
+        fake_zero = FakeRobotClient()
+        with Esp32Interface(fake_zero, config=cfg, clock=clock) as esp_zero:
+            esp_zero.send_motion_command(
+                MotionCommand(forward_m_s=5e-5, turn_rad_s=0.0)
+            )
+            self.assertTrue(fake_zero.wait_for_motion_count(1))
+            self.assertEqual(
+                fake_zero.motion_calls[0],
+                {"forward_m_s": 5e-5, "yaw_rate_rad_s": 0.0},
+            )
+
+            # Transition to exact (0.0, 0.0) MUST bypass _MOTION_EPS deduplication.
+            esp_zero.send_motion_command(MotionCommand(forward_m_s=0.0, turn_rad_s=0.0))
+            self.assertTrue(fake_zero.wait_for_motion_count(2))
+            self.assertEqual(
+                fake_zero.motion_calls[1],
+                {"forward_m_s": 0.0, "yaw_rate_rad_s": 0.0},
+            )
+
+            # Repeated exact zero IS deduplicated.
+            esp_zero.send_motion_command(MotionCommand(forward_m_s=0.0, turn_rad_s=0.0))
+            self.assertTrue(fake_zero.wait_for_imu_polls(2))
+            self.assertEqual(len(fake_zero.motion_calls), 2)
+
+    def test_send_motion_command_error_latching_cache_reset_and_stopped_noop(
+        self,
+    ) -> None:
+        fake = FakeRobotClient()
+        self.addCleanup(fake.release_imu_pause)
+        clock = FakeClock(700.0)
+        cfg = Esp32InterfaceConfig(
+            poll_hz=200.0, enable_imu=True, enable_odometry=False
+        )
+        esp = Esp32Interface(fake, config=cfg, clock=clock)
+
+        # 1. Safe no-op before start().
+        esp.send_motion_command(MotionCommand(forward_m_s=0.015, turn_rad_s=-0.060))
+        self.assertEqual(fake.motion_calls, [])
+
+        with esp:
+            # 2. Error latching & recovery without updating _last_sent_motion on failure.
+            fake.set_motion_reply = (True, "LOCO_OK")
+            esp.send_motion_command(MotionCommand(forward_m_s=0.010, turn_rad_s=0.0))
+            self.assertTrue(fake.wait_for_motion_count(1))
+            self.assertIsNone(esp.last_motion_error)
+
+            fake.set_motion_reply = (False, "LOCO_RATE_LIMIT")
+            esp.send_motion_command(MotionCommand(forward_m_s=0.015, turn_rad_s=0.0))
+            self.assertTrue(fake.wait_for_motion_count(2))
+            self.assertTrue(
+                _wait_until(lambda: esp.last_motion_error == "LOCO_RATE_LIMIT")
+            )
+
+            # Re-sending the exact same rejected command is NOT deduplicated and clears error.
+            fake.set_motion_reply = (True, "LOCO_OK")
+            esp.send_motion_command(MotionCommand(forward_m_s=0.015, turn_rad_s=0.0))
+            self.assertTrue(fake.wait_for_motion_count(3))
+            self.assertTrue(_wait_until(lambda: esp.last_motion_error is None))
+            self.assertEqual(
+                fake.motion_calls[2],
+                {"forward_m_s": 0.015, "yaw_rate_rad_s": 0.0},
+            )
+
+            # 3. Cache & pending-motion reset on request_stop() (without deadlocking paused worker).
+            fake.stop_reply = (True, "LOCO_ALREADY_STOPPED")
+            stop_result: list[tuple[bool, str]] = []
+
+            self.assertTrue(fake.pause_next_imu())
+            stop_thread = threading.Thread(
+                target=lambda: stop_result.append(esp.request_stop(wait=False)),
+                daemon=True,
+            )
+            try:
+                esp.send_motion_command(
+                    MotionCommand(forward_m_s=0.012, turn_rad_s=0.0)
+                )
+                stop_thread.start()
+                self.assertTrue(
+                    _wait_until(lambda: not esp._cmd_queue.empty(), timeout_s=1.0)
+                )
+            finally:
+                fake.release_imu_pause()
+
+            stop_thread.join(timeout=1.0)
+            self.assertEqual(stop_result, [(True, "LOCO_ALREADY_STOPPED")])
+            # Dropped pending (0.012, 0.0) must never have been sent.
+            self.assertTrue(fake.wait_for_imu_polls(2))
+            self.assertEqual(len(fake.motion_calls), 3)
+
+            # Re-sending (0.015, 0.0) (same as last accepted before stop) is NOT deduplicated.
+            esp.send_motion_command(MotionCommand(forward_m_s=0.015, turn_rad_s=0.0))
+            self.assertTrue(fake.wait_for_motion_count(4))
+            self.assertEqual(
+                fake.motion_calls[3],
+                {"forward_m_s": 0.015, "yaw_rate_rad_s": 0.0},
+            )
+
+            # 4. Cache reset on request_disable_pwm(): same velocity sends again.
+            self.assertEqual(esp.request_disable_pwm(), (True, "COMM_OK"))
+            esp.send_motion_command(MotionCommand(forward_m_s=0.015, turn_rad_s=0.0))
+            self.assertTrue(fake.wait_for_motion_count(5))
+            self.assertEqual(
+                fake.motion_calls[4],
+                {"forward_m_s": 0.015, "yaw_rate_rad_s": 0.0},
+            )
+
+        # 5. Safe no-op after stop().
+        count_after_stop = len(fake.motion_calls)
+        esp.send_motion_command(MotionCommand(forward_m_s=0.012, turn_rad_s=0.030))
+        self.assertEqual(len(fake.motion_calls), count_after_stop)
 
 
 if __name__ == "__main__":

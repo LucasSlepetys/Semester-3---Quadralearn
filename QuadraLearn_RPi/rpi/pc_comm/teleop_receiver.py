@@ -18,15 +18,6 @@ ALLOWED_TELEOP_KEYS: frozenset[str] = frozenset(
         "s",  # backward
         "a",  # turn left (CCW)
         "d",  # turn right (CW)
-        "q",  # sideways left
-        "e",  # sideways right
-        "i",  # pitch up
-        "k",  # pitch down
-        "j",  # roll left
-        "l",  # roll right
-        "r",  # height up
-        "f",  # height down
-        "c",  # reset posture to neutral
     }
 )
 

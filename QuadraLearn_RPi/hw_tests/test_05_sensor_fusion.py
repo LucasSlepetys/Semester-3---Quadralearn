@@ -2,10 +2,10 @@
 Run from QuadraLearn_RPi/:
 
 stand mode (live IMU tilt stabilization + camera + PC visualizer, PWM stays OFF):
-python -m hw_tests.test_05_sensor_fusion --port /dev/ttyUSB0 --pc-ip <PC-IP>
+python -m hw_tests.test_05_sensor_fusion --port /dev/serial0 --pc-ip <PC-IP>
 
 floor mode (adds prepare -> confirm_on_floor + odometry-shifted ObstacleMemory):
-python -m hw_tests.test_05_sensor_fusion --port /dev/ttyUSB0 --pc-ip <PC-IP> --floor
+python -m hw_tests.test_05_sensor_fusion --port /dev/serial0 --pc-ip <PC-IP> --floor
 """
 
 from __future__ import annotations
@@ -66,8 +66,11 @@ def _send_packet(sender, packet) -> None:
 def _run(args: argparse.Namespace) -> int:
     from rpi.contracts import MotionCommand, NavState, TelemetryPacket
     from rpi.esp32_comm.esp32_interface import Esp32Interface
-    from rpi.pc_comm.wifi_sender import RPiWifiSender, SenderConfig
-    from rpi.point_memory.obstacle_memory import ObstacleMemory, ObstacleMemoryConfig
+    from rpi.pc_comm.telemetry_sender import RPiWifiSender, SenderConfig
+    from rpi.point_memory.point_cloud_memory import (
+        ObstacleMemory,
+        ObstacleMemoryConfig,
+    )
     from rpi.sensors.camera_interface import CameraInterface
 
     rep = TestReporter(

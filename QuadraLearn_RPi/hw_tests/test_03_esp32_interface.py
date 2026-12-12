@@ -2,13 +2,13 @@
 Run from QuadraLearn_RPi/:
 
 stand mode (IMU polling + manual tilt sign check, PWM stays OFF):
-python -m hw_tests.test_03_esp32_interface --port /dev/ttyUSB0
+python -m hw_tests.test_03_esp32_interface --port /dev/serial0
 
 stand mode without manual tilt prompts:
-python -m hw_tests.test_03_esp32_interface --port /dev/ttyUSB0 --skip-tilt-check
+python -m hw_tests.test_03_esp32_interface --port /dev/serial0 --skip-tilt-check
 
 full floor test (includes prepare -> confirm_on_floor -> get_odom -> reset -> disable_pwm):
-python -m hw_tests.test_03_esp32_interface --port /dev/ttyUSB0 --floor
+python -m hw_tests.test_03_esp32_interface --port /dev/serial0 --floor
 """
 
 from __future__ import annotations

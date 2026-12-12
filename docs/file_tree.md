@@ -2,7 +2,6 @@
 ```
 Quadruped_System
 ├─ docs
-│  ├─ file_tree.md
 │  ├─ module_manuals
 │  │  ├─ COORDINATOR.md
 │  │  ├─ OBSTACLE_MEMORY.md
@@ -217,12 +216,34 @@ Quadruped_System
 │  ├─ pc
 │  │  ├─ main.py
 │  │  ├─ point_cloud_visualizer.py
+│  │  ├─ telemetry_contracts.py
+│  │  ├─ telemetry_receiver.py
 │  │  ├─ teleop_sender.py
-│  │  ├─ wifi_receiver.py
-│  │  ├─ wire_contracts.py
 │  │  └─ __init__.py
 │  └─ requirements.txt
 ├─ QuadraLearn_RPi
+│  ├─ hw_tests
+│  │  ├─ common.py
+│  │  ├─ methodology
+│  │  │  ├─ hardware_testing_methodology_overview.md
+│  │  │  ├─ stage_1_esp32_link_read_only_sensors.md
+│  │  │  ├─ stage_2_esp32_floor_odometry_bring_up.md
+│  │  │  ├─ stage_3_rpi_esp32interface_tilt_signs.md
+│  │  │  ├─ stage_4_rpi_perception_pc_wifi_telemetry.md
+│  │  │  ├─ stage_5_full_read_only_sensor_fusion.md
+│  │  │  ├─ stage_6_direct_esp32_walking_odometry_accuracy.md
+│  │  │  ├─ stage_7_manualteleoptask_via_systemcoordinator.md
+│  │  │  ├─ stage_8_manualgoaltask_via_systemcoordinator.md
+│  │  │  └─ stage_9_autonomoussearchtask_arena_integration.md
+│  │  ├─ test_01_esp32_link.py
+│  │  ├─ test_02_esp32_odometry_floor.py
+│  │  ├─ test_03_esp32_interface.py
+│  │  ├─ test_04_rpi_perception_wifi.py
+│  │  ├─ test_05_sensor_fusion.py
+│  │  ├─ test_06_walking_odometry.py
+│  │  ├─ test_07_teleop_task.py
+│  │  ├─ test_08_manual_goal_task.py
+│  │  └─ test_09_autonomous_search_task.py
 │  ├─ requirements.txt
 │  └─ rpi
 │     ├─ contracts.py
@@ -242,17 +263,15 @@ Quadruped_System
 │     │  ├─ obstacle_avoidance.py
 │     │  └─ __init__.py
 │     ├─ pc_comm
+│     │  ├─ telemetry_sender.py
 │     │  ├─ teleop_receiver.py
-│     │  ├─ wifi_sender.py
 │     │  └─ __init__.py
 │     ├─ point_memory
-│     │  ├─ obstacle_memory.py
+│     │  ├─ point_cloud_memory.py
 │     │  └─ __init__.py
 │     ├─ sensors
 │     │  ├─ camera_interface.py
 │     │  └─ __init__.py
-│     ├─ tests
-│     │  └─ test_esp32_interface.py
 │     └─ __init__.py
 └─ tests
    ├─ odometry

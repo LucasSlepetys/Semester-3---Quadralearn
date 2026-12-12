@@ -2,10 +2,10 @@
 Run from QuadraLearn_RPi/:
 
 default (guided prepare -> confirm_on_floor -> 3 s odom check -> reset):
-python -m hw_tests.test_02_esp32_odometry_floor --port /dev/ttyUSB0
+python -m hw_tests.test_02_esp32_odometry_floor --port /dev/serial0
 
 custom sample window and drift limit:
-python -m hw_tests.test_02_esp32_odometry_floor --port /dev/ttyUSB0 --sample-s 5 --max-drift-m 0.03
+python -m hw_tests.test_02_esp32_odometry_floor --port /dev/serial0 --sample-s 5 --max-drift-m 0.03
 """
 
 from __future__ import annotations

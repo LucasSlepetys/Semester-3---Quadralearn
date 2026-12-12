@@ -3,8 +3,8 @@ from __future__ import annotations
 import time
 import unittest
 
+from pc.telemetry_receiver import PCWifiReceiver, ReceiverConfig
 from pc.teleop_sender import PCTeleopSender, TeleopSenderConfig
-from pc.wifi_receiver import PCWifiReceiver, ReceiverConfig
 from rpi.contracts import (
     GoalObservation,
     MotionCommand,
@@ -13,7 +13,6 @@ from rpi.contracts import (
     SystemEvent,
     SystemState,
     TaskRequest,
-    TeleopMotionCommand,
 )
 from rpi.coordinator import (
     AutonomousSearchTask,
@@ -24,9 +23,9 @@ from rpi.coordinator import (
     SystemCoordinator,
 )
 from rpi.navigation import AutonomousNavigator, NavigationConfig
+from rpi.pc_comm.telemetry_sender import RPiWifiSender, SenderConfig
 from rpi.pc_comm.teleop_receiver import RPiTeleopReceiver, TeleopReceiverConfig
-from rpi.pc_comm.wifi_sender import RPiWifiSender, SenderConfig
-from rpi.point_memory.obstacle_memory import ObstacleMemory, ObstacleMemoryConfig
+from rpi.point_memory.point_cloud_memory import ObstacleMemory, ObstacleMemoryConfig
 
 
 def _snapshot(t_now: float, goal_obs: GoalObservation | None = None) -> SensorSnapshot:
@@ -52,11 +51,11 @@ class TestCoordinatorEndToEndIntegration(unittest.TestCase):
         assert pc_rx._sock is not None
         telemetry_port = int(pc_rx._sock.getsockname()[1])
 
-        wifi_sender = RPiWifiSender(
+        telemetry_sender = RPiWifiSender(
             SenderConfig(pc_ip="127.0.0.1", port=telemetry_port)
         )
-        wifi_sender.connect()
-        self.addCleanup(wifi_sender.close)
+        telemetry_sender.connect()
+        self.addCleanup(telemetry_sender.close)
 
         # Real teleop UDP receiver on ephemeral loopback port (pre-bound so sender knows port).
         teleop_rx = RPiTeleopReceiver(TeleopReceiverConfig(bind_ip="127.0.0.1", port=0))
@@ -95,7 +94,7 @@ class TestCoordinatorEndToEndIntegration(unittest.TestCase):
                     receiver=teleop_rx, config=teleop_cfg
                 ),
             },
-            telemetry_sender=wifi_sender,
+            telemetry_sender=telemetry_sender,
             locomotion_sink=dispatched_cmds.append,
         )
         self.addCleanup(coord.shutdown)
@@ -145,26 +144,26 @@ class TestCoordinatorEndToEndIntegration(unittest.TestCase):
         self.assertEqual(cmd.turn_rad_s, 0.0)
         self.assertEqual(cmd.source, "COORDINATOR")
 
-        # 3. Immediately START(MANUAL_GOAL, distance_m=0.2, use_odometry=False) with NO prior STOP.
+        # 3. Immediately START(MANUAL_GOAL, distance_m=0.06, use_odometry=False) with NO prior STOP.
         t_now = round(t_now + 0.1, 4)
         cmd, status = coord.step(
             _snapshot(t_now),
             pending_request=TaskRequest.start(
-                SystemState.MANUAL_GOAL, distance_m=0.2, use_odometry=False
+                SystemState.MANUAL_GOAL, distance_m=0.06, use_odometry=False
             ),
         )
         self.assertEqual(status.state, SystemState.MANUAL_GOAL)
         self.assertEqual(status.event, SystemEvent.RUNNING)
-        self.assertAlmostEqual(cmd.forward_m_s, 0.05)
+        self.assertAlmostEqual(cmd.forward_m_s, 0.015)
 
-        # Step 4.0 s total (default speed 0.05 m/s -> 0.2 m / 0.05 = 4.0 s).
+        # Step 4.0 s total (default speed 0.015 m/s -> 0.06 m / 0.015 = 4.0 s).
         for step_idx in range(1, 41):
             t_now = round(t_now + 0.1, 4)
             cmd, status = coord.step(_snapshot(t_now))
             if step_idx < 40:
                 self.assertEqual(status.state, SystemState.MANUAL_GOAL)
                 self.assertEqual(status.event, SystemEvent.RUNNING)
-                self.assertAlmostEqual(cmd.forward_m_s, 0.05)
+                self.assertAlmostEqual(cmd.forward_m_s, 0.015)
 
         self.assertEqual(status.state, SystemState.IDLE)
         self.assertEqual(status.event, SystemEvent.COMPLETED)
@@ -185,8 +184,7 @@ class TestCoordinatorEndToEndIntegration(unittest.TestCase):
         time.sleep(0.01)
         t_now = round(t_now + 0.1, 4)
         cmd, status = coord.step(_snapshot(t_now))
-        self.assertIsInstance(cmd, TeleopMotionCommand)
-        assert isinstance(cmd, TeleopMotionCommand)
+        self.assertIs(type(cmd), MotionCommand)
         self.assertAlmostEqual(cmd.forward_m_s, teleop_cfg.max_forward_m_s)
         self.assertAlmostEqual(cmd.turn_rad_s, teleop_cfg.max_turn_rad_s)
         self.assertEqual(dispatched_cmds[-1], cmd)
@@ -199,8 +197,8 @@ class TestCoordinatorEndToEndIntegration(unittest.TestCase):
         self.assertAlmostEqual(cmd.forward_m_s, 0.0)
         self.assertAlmostEqual(cmd.turn_rad_s, 0.0)
 
-        # Packet ["i"] -> pitch integrates positively; mid-teleop START(AUTONOMOUS_SEARCH) is REJECTED.
-        self.assertTrue(teleop_sender.send_keys(["i"]))
+        # Mid-teleop START(AUTONOMOUS_SEARCH) is REJECTED while ["w"] keeps running.
+        self.assertTrue(teleop_sender.send_keys(["w"]))
         time.sleep(0.01)
         t_now = round(t_now + 0.2, 4)
         cmd, status = coord.step(
@@ -209,20 +207,18 @@ class TestCoordinatorEndToEndIntegration(unittest.TestCase):
         )
         self.assertEqual(status.state, SystemState.MANUAL_TELEOP)
         self.assertEqual(status.event, SystemEvent.REJECTED)
-        self.assertIsInstance(cmd, TeleopMotionCommand)
-        assert isinstance(cmd, TeleopMotionCommand)
-        self.assertGreater(cmd.pitch_rad, 0.0)
+        self.assertIs(type(cmd), MotionCommand)
+        self.assertAlmostEqual(cmd.forward_m_s, teleop_cfg.max_forward_m_s)
 
-        # Packet ["c"] -> posture resets to neutral.
-        self.assertTrue(teleop_sender.send_keys(["c"]))
+        # Removed keys (lateral/posture) are filtered out to zero motion.
+        self.assertTrue(teleop_sender.send_keys(["q", "e", "i", "c"]))
         time.sleep(0.01)
         t_now = round(t_now + 0.1, 4)
         cmd, status = coord.step(_snapshot(t_now))
         self.assertEqual(status.event, SystemEvent.RUNNING)
-        assert isinstance(cmd, TeleopMotionCommand)
-        self.assertEqual(cmd.pitch_rad, 0.0)
-        self.assertEqual(cmd.roll_rad, 0.0)
-        self.assertEqual(cmd.height_offset_m, 0.0)
+        self.assertIs(type(cmd), MotionCommand)
+        self.assertEqual(cmd.forward_m_s, 0.0)
+        self.assertEqual(cmd.turn_rad_s, 0.0)
 
         # Drive forward, then advance clock past deadman_timeout_s (> 0.40 s) -> zero velocity.
         self.assertTrue(teleop_sender.send_keys(["w"]))
@@ -236,21 +232,16 @@ class TestCoordinatorEndToEndIntegration(unittest.TestCase):
         self.assertEqual(status.state, SystemState.MANUAL_TELEOP)
         self.assertEqual(cmd.forward_m_s, 0.0)
 
-        # Send STOP -> clean exit to IDLE (STOPPED) with neutral posture.
+        # Send STOP -> clean exit to IDLE (STOPPED) with zero MotionCommand.
         t_now = round(t_now + 0.1, 4)
         cmd, status = coord.step(
             _snapshot(t_now), pending_request=TaskRequest.stop(t_now)
         )
         self.assertEqual(status.state, SystemState.IDLE)
         self.assertEqual(status.event, SystemEvent.STOPPED)
-        self.assertIsInstance(cmd, TeleopMotionCommand)
-        assert isinstance(cmd, TeleopMotionCommand)
+        self.assertIs(type(cmd), MotionCommand)
         self.assertEqual(cmd.forward_m_s, 0.0)
         self.assertEqual(cmd.turn_rad_s, 0.0)
-        self.assertEqual(cmd.lateral_m_s, 0.0)
-        self.assertEqual(cmd.roll_rad, 0.0)
-        self.assertEqual(cmd.pitch_rad, 0.0)
-        self.assertEqual(cmd.height_offset_m, 0.0)
 
         # Verify PCWifiReceiver successfully decoded telemetry streamed by SystemCoordinator.
         telem_pkt = pc_rx.receive()

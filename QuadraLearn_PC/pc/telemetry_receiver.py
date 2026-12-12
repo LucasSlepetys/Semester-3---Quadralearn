@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 
 try:
-    from .wire_contracts import (
+    from .telemetry_contracts import (
         GoalObservation,
         MotionCommand,
         NavState,
@@ -15,7 +15,7 @@ try:
         TelemetryPacket,
     )
 except ImportError:
-    from pc.wire_contracts import (  # pyright: ignore[reportMissingImports]
+    from pc.telemetry_contracts import (  # pyright: ignore[reportMissingImports]
         GoalObservation,
         MotionCommand,
         NavState,
@@ -123,7 +123,7 @@ class PCWifiReceiver:
                 tags = np.asarray(raw_tags, dtype=np.float64)
                 if (
                     xy.ndim != 2
-                    or xy.shape[1] != 2
+                    or np.size(xy, axis=1) != 2
                     or tags.ndim != 1
                     or len(xy) != len(tags)
                 ):

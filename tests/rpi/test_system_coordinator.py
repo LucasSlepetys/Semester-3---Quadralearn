@@ -12,7 +12,6 @@ from rpi.contracts import (
     SystemState,
     TaskRequest,
     TelemetryPacket,
-    TeleopMotionCommand,
 )
 from rpi.coordinator.system_coordinator import SystemCoordinator
 from rpi.coordinator.tasks import (
@@ -153,12 +152,9 @@ class TestSystemCoordinator(unittest.TestCase):
         self.assertEqual(st_stop.event, SystemEvent.STOPPED)
         self.assertEqual(auto_task.exit_calls, 1)
         self.assertEqual(cmd_stop.forward_m_s, 0.0)
+        self.assertEqual(cmd_stop.turn_rad_s, 0.0)
         self.assertEqual(cmd_stop.source, "COORDINATOR")
-        self.assertIsInstance(cmd_stop, TeleopMotionCommand)
-        assert isinstance(cmd_stop, TeleopMotionCommand)
-        self.assertEqual(cmd_stop.pitch_rad, 0.0)
-        self.assertEqual(cmd_stop.roll_rad, 0.0)
-        self.assertEqual(cmd_stop.height_offset_m, 0.0)
+        self.assertIs(type(cmd_stop), MotionCommand)
 
     def test_completed_returns_to_idle_and_accepts_immediate_next_start(self) -> None:
         goal_task = _SpyTask(cmd_fwd=0.05)
@@ -279,6 +275,9 @@ class TestSystemCoordinator(unittest.TestCase):
         self.assertIsNone(defaults.teleop_port)
         self.assertEqual(defaults.initial_mode, "idle")
         self.assertIsNone(defaults.esp32_port)
+
+        esp_default = rpi_main.parse_args(["--esp32-port"])
+        self.assertEqual(esp_default.esp32_port, "/dev/serial0")
 
     def test_camera_interface_import_runtime_skip_when_picamera2_missing(self) -> None:
         try:
