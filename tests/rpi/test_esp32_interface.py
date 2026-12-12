@@ -1,9 +1,6 @@
-"""
-python -m unittest tests.rpi.test_esp32_interface -v
-"""
-
 from __future__ import annotations
 
+import copy
 import math
 import threading
 import time
@@ -13,7 +10,10 @@ from typing import Any
 import numpy as np
 
 from rpi.contracts import PointCloud, PointTag
-from rpi.esp32_comm.esp32_interface import Esp32Interface, Esp32InterfaceConfig
+from rpi.esp32_comm.esp32_interface import (
+    Esp32Interface,
+    Esp32InterfaceConfig,
+)
 from rpi.point_memory.obstacle_memory import ObstacleMemory, ObstacleMemoryConfig
 
 
@@ -31,11 +31,17 @@ class FakeRobotClient:
     def __init__(self) -> None:
         self.connected = False
         self._lock = threading.Lock()
+        self._next_id = 10
         self._imu_reply: dict[str, Any] = self._make_imu_reply(0.1, -0.05, 0.2)
         self._odom_reply: dict[str, Any] = self._make_odom_reply(
             x=0.0, y=0.0, yaw=0.0, sampled_at_us=1_000_000, reset_epoch=1
         )
+        self._status: dict[str, Any] = {"state": "STATE_IDLE", "command": {}}
         self.reset_allowed = True
+        self.prepare_reply_code = "COMM_OK"
+        self.prepare_accepted = True
+        self.confirm_allowed = True
+        self.last_prepare_id: int | None = None
 
     @staticmethod
     def _make_imu_reply(
@@ -133,6 +139,32 @@ class FakeRobotClient:
         with self._lock:
             self._odom_reply = reply
 
+    def set_prepare_outcome(
+        self, request_id: int, result: str, code: str = "COMM_OK"
+    ) -> None:
+        with self._lock:
+            self._status = {
+                "state": (
+                    "STATE_WAITING_FOR_FLOOR"
+                    if result == "OP_COMPLETED"
+                    else "STATE_IDLE"
+                ),
+                "command": {
+                    "prepare": {
+                        "latest": {
+                            "request_id": request_id,
+                            "result": result,
+                            "code": code,
+                        },
+                        "last_finished": {
+                            "request_id": request_id,
+                            "result": result,
+                            "code": code,
+                        },
+                    }
+                },
+            }
+
     def connect(self) -> None:
         self.connected = True
 
@@ -143,16 +175,27 @@ class FakeRobotClient:
         with self._lock:
             return self._imu_reply
 
+    def latest_status(self) -> tuple[dict[str, Any], float]:
+        with self._lock:
+            return copy.deepcopy(self._status), 0.01
+
     def request(
         self, module: str, command: str, params: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         del params
         with self._lock:
+            self._next_id += 1
+            req_id = self._next_id
+
             if module == "odometry" and command == "get_snapshot":
                 return self._odom_reply
             if module == "odometry" and command == "reset":
                 if not self.reset_allowed:
-                    return {"accepted": False, "code": "ODOM_NOT_ON_FLOOR"}
+                    return {
+                        "id": req_id,
+                        "accepted": False,
+                        "code": "ODOM_NOT_ON_FLOOR",
+                    }
                 next_epoch = int(self._odom_reply["data"]["reset_epoch"]) + 1
                 self._odom_reply = self._make_odom_reply(
                     x=0.0,
@@ -162,7 +205,35 @@ class FakeRobotClient:
                     reset_epoch=next_epoch,
                 )
                 return self._odom_reply
-            return {"accepted": False, "code": "COMM_UNKNOWN_MODULE"}
+            if module == "locomotion" and command == "prepare":
+                self.last_prepare_id = req_id
+                return {
+                    "id": req_id,
+                    "accepted": self.prepare_accepted,
+                    "code": self.prepare_reply_code,
+                }
+            if module == "locomotion" and command == "confirm_on_floor":
+                if not self.confirm_allowed:
+                    return {
+                        "id": req_id,
+                        "accepted": False,
+                        "code": "LOCO_NOT_WAITING_FOR_FLOOR",
+                    }
+                self._status["state"] = "STATE_STANDING"
+                return {"id": req_id, "accepted": True, "code": "COMM_OK"}
+            if module == "locomotion" and command == "disable_pwm":
+                self._status["state"] = "STATE_IDLE"
+                self._odom_reply = self._make_odom_reply(
+                    x=0.0,
+                    y=0.0,
+                    yaw=0.0,
+                    sampled_at_us=3_000_000,
+                    reset_epoch=1,
+                    quality="UNAVAILABLE",
+                    age_us=None,
+                )
+                return {"id": req_id, "accepted": True, "code": "COMM_OK"}
+            return {"id": req_id, "accepted": False, "code": "COMM_UNKNOWN_MODULE"}
 
 
 def _wait_until(predicate, timeout_s: float = 1.0) -> bool:
@@ -188,7 +259,6 @@ class TestEsp32Interface(unittest.TestCase):
             self.assertAlmostEqual(imu.pitch, -0.05)
             self.assertEqual(esp.get_tilt_rad(), (0.1, -0.05))
 
-            # Explicit UNAVAILABLE clears cache; get_tilt_rad still returns a safe tuple.
             fake.set_imu(
                 fake._make_imu_reply(
                     0.1, -0.05, 0.2, quality="UNAVAILABLE", age_us=None
@@ -204,21 +274,16 @@ class TestEsp32Interface(unittest.TestCase):
 
         with Esp32Interface(fake, config=cfg, clock=clock) as esp:
             self.assertTrue(_wait_until(lambda: esp.get_odom() is not None))
-            first = esp.get_odom()
-            assert first is not None
             self.assertEqual(esp.odom_reset_epoch, 1)
 
-            # Advance clock without advancing ESP32 sampled_at_us -> cache expires to None.
             clock.now += 1.0
             self.assertIsNone(esp.get_odom())
 
-            # Rejection path for odometry/reset.
             fake.reset_allowed = False
             ok, code = esp.request_odometry_reset()
             self.assertFalse(ok)
             self.assertEqual(code, "ODOM_NOT_ON_FLOOR")
 
-            # Accepted reset increments reset_epoch and publishes fresh zero pose.
             fake.reset_allowed = True
             ok, code = esp.request_odometry_reset()
             self.assertTrue(ok)
@@ -240,11 +305,9 @@ class TestEsp32Interface(unittest.TestCase):
             p0 = esp.get_odom()
             assert p0 is not None
 
-            # Seed one boundary point at (0.50 m ahead, 0.00 m left).
             cam_cloud = PointCloud.from_xy([[0.50, 0.0]], PointTag.BOUNDARY, clock.now)
             memory.update(t_now=clock.now, odom_pose=p0, camera_points=cam_cloud)
 
-            # Robot moves +0.10 m forward on ESP32.
             clock.now += 0.1
             fake.set_odom(
                 fake._make_odom_reply(
@@ -263,6 +326,58 @@ class TestEsp32Interface(unittest.TestCase):
             shifted = memory.update(t_now=clock.now, odom_pose=p1)
             self.assertEqual(len(shifted), 1)
             np.testing.assert_allclose(shifted.xy[0], [0.40, 0.0], atol=1e-6)
+
+    def test_prepare_confirm_floor_and_disable_pwm(self) -> None:
+        fake = FakeRobotClient()
+        clock = FakeClock(300.0)
+        cfg = Esp32InterfaceConfig(poll_hz=100.0, max_cache_age_s=1.0)
+
+        with Esp32Interface(fake, config=cfg, clock=clock) as esp:
+            self.assertTrue(_wait_until(lambda: esp.get_odom() is not None))
+
+            # ALREADY_* reply returns immediately without waiting for async completion.
+            fake.prepare_reply_code = "ALREADY_PREPARED"
+            ok, code = esp.request_prepare(wait=True, timeout_s=0.1)
+            self.assertTrue(ok)
+            self.assertEqual(code, "ALREADY_PREPARED")
+
+            # Normal prepare waits asynchronously until OP_COMPLETED appears in latest_status().
+            fake.prepare_reply_code = "COMM_OK"
+
+            def _complete_prepare_soon() -> None:
+                _wait_until(lambda: fake.last_prepare_id is not None, timeout_s=0.5)
+                time.sleep(0.03)
+                assert fake.last_prepare_id is not None
+                fake.set_prepare_outcome(
+                    fake.last_prepare_id, "OP_COMPLETED", "COMM_OK"
+                )
+
+            # Use a fresh non-polling window so req_id matches prepare cleanly.
+            fake.set_imu(fake._make_imu_reply(0.1, -0.05, 0.2))
+            completer = threading.Thread(target=_complete_prepare_soon, daemon=True)
+            completer.start()
+            ok, code = esp.request_prepare(wait=True, timeout_s=1.0)
+            completer.join()
+            self.assertTrue(ok)
+            self.assertEqual(code, "COMM_OK")
+
+            # Wait timeout returns cleanly if OP_COMPLETED never arrives.
+            ok, code = esp.request_prepare(wait=True, timeout_s=0.05)
+            self.assertFalse(ok)
+            self.assertEqual(code, "WAIT_TIMEOUT")
+
+            # confirm_on_floor rejection & acceptance.
+            fake.confirm_allowed = False
+            self.assertEqual(
+                esp.request_confirm_on_floor(), (False, "LOCO_NOT_WAITING_FOR_FLOOR")
+            )
+            fake.confirm_allowed = True
+            self.assertEqual(esp.request_confirm_on_floor(), (True, "COMM_OK"))
+
+            # disable_pwm clears cached odometry immediately.
+            self.assertIsNotNone(esp.get_odom())
+            self.assertEqual(esp.request_disable_pwm(), (True, "COMM_OK"))
+            self.assertIsNone(esp.get_odom())
 
 
 if __name__ == "__main__":

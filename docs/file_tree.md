@@ -2,6 +2,7 @@
 ```
 Quadruped_System
 ├─ docs
+│  ├─ file_tree.md
 │  ├─ module_manuals
 │  │  ├─ COORDINATOR.md
 │  │  ├─ OBSTACLE_MEMORY.md
@@ -9,8 +10,8 @@ Quadruped_System
 │  │  ├─ RPI_PC_WIFI_COMM.md
 │  │  ├─ SEARCH_ALGORITHM.md
 │  │  └─ VISUALIZER.md
-│  └─ ODOMETRY_INTERFACE.md
-├─ file_tree.md
+│  ├─ ODOMETRY_INTERFACE.md
+│  └─ TODO.md
 ├─ pyproject.toml
 ├─ QuadraLearn_ESP32
 │  ├─ include
@@ -250,25 +251,26 @@ Quadruped_System
 │     ├─ sensors
 │     │  ├─ camera_interface.py
 │     │  └─ __init__.py
+│     ├─ tests
+│     │  └─ test_esp32_interface.py
 │     └─ __init__.py
-├─ REORGANIZATION_INSTRUCTIONS.md
-├─ tests
-│  ├─ odometry
-│  │  ├─ test_anchor_manager.cpp
-│  │  ├─ test_common.h
-│  │  ├─ test_main.cpp
-│  │  ├─ test_math_transforms.cpp
-│  │  ├─ test_odometry_coordinator.cpp
-│  │  ├─ test_position_estimator.cpp
-│  │  └─ test_yaw_estimator.cpp
-│  └─ rpi
-│     ├─ test_contracts_coordinator.py
-│     ├─ test_coordinator_integration.py
-│     ├─ test_coordinator_tasks.py
-│     ├─ test_esp32_interface.py
-│     ├─ test_system_coordinator.py
-│     ├─ test_teleop_comm.py
-│     └─ __init__.py
-└─ TODO.md
+└─ tests
+   ├─ odometry
+   │  ├─ test_anchor_manager.cpp
+   │  ├─ test_common.h
+   │  ├─ test_main.cpp
+   │  ├─ test_math_transforms.cpp
+   │  ├─ test_odometry_coordinator.cpp
+   │  ├─ test_position_estimator.cpp
+   │  └─ test_yaw_estimator.cpp
+   ├─ pc
+   └─ rpi
+      ├─ test_contracts_coordinator.py
+      ├─ test_coordinator_integration.py
+      ├─ test_coordinator_tasks.py
+      ├─ test_esp32_interface.py
+      ├─ test_system_coordinator.py
+      ├─ test_teleop_comm.py
+      └─ __init__.py
 
 ```

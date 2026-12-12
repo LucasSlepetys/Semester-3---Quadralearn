@@ -5,7 +5,7 @@ import queue
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, Self
 
 try:
     from ..contracts import ImuReading, OdomPose, PointCloud, PointTag
@@ -30,6 +30,7 @@ class RobotClientProtocol(Protocol):
     def connect(self) -> None: ...
     def close(self) -> None: ...
     def get_imu(self) -> dict[str, Any]: ...
+    def latest_status(self) -> tuple[dict[str, Any], float]: ...
     def request(
         self, module: str, command: str, params: dict[str, Any] | None = None
     ) -> dict[str, Any]: ...
@@ -97,6 +98,7 @@ class _PendingCommand:
     done: threading.Event = field(default_factory=threading.Event)
     accepted: bool = False
     code: str = "NOT_EXECUTED"
+    request_id: int | None = None
 
 
 class Esp32Interface:
@@ -208,7 +210,7 @@ class Esp32Interface:
             with self._lock:
                 self._healthy = False
 
-    def __enter__(self) -> Esp32Interface:
+    def __enter__(self) -> Self:
         self.start()
         return self
 
@@ -241,6 +243,15 @@ class Esp32Interface:
 
     def _is_fresh(self, sample_ts: float) -> bool:
         return (self._clock() - sample_ts) <= self.config.max_cache_age_s
+
+    def get_locomotion_status(self) -> tuple[dict[str, Any], float] | None:
+        """Return (copied status dict, age_s) from RobotClient's async cache, or None."""
+        if not self.is_healthy:
+            return None
+        try:
+            return self._client.latest_status()
+        except Exception:
+            return None
 
     def get_imu(self) -> ImuReading | None:
         """Return latest fresh ImuReading, or None if unavailable or stale."""
@@ -277,18 +288,113 @@ class Esp32Interface:
     # Serialized command requests
     # ------------------------------------------------------------------
 
+    def _send_command(
+        self,
+        module: str,
+        command: str,
+        params: dict[str, Any] | None = None,
+        timeout_s: float = 2.0,
+    ) -> _PendingCommand:
+        pending = _PendingCommand(
+            module=module,
+            command=command,
+            params={} if params is None else dict(params),
+        )
+        if self._stop.is_set() or not self.is_healthy:
+            pending.accepted = False
+            pending.code = "NOT_CONNECTED"
+            return pending
+        self._cmd_queue.put(pending)
+        if not pending.done.wait(timeout=max(0.0, float(timeout_s))):
+            pending.accepted = False
+            pending.code = "TIMEOUT"
+        return pending
+
+    def _wait_for_operation_completion(
+        self, command: str, request_id: int, timeout_s: float
+    ) -> tuple[bool, str]:
+        """Poll RobotClient's async status cache on the caller thread until completion.
+
+        Uses wall-clock monotonic time so waiting remains bounded even with a
+        manual test clock, and exits immediately if stop() or link loss occurs.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while True:
+            if self._stop.is_set():
+                return (False, "STOPPED")
+            if not self.is_healthy:
+                return (False, "LINK_LOST")
+
+            status_pair = self.get_locomotion_status()
+            if status_pair is not None:
+                status, _ = status_pair
+                cmd_map = status.get("command")
+                records = cmd_map.get(command) if isinstance(cmd_map, dict) else None
+                if isinstance(records, dict):
+                    for key in ("latest", "last_finished"):
+                        record = records.get(key)
+                        if not isinstance(record, dict):
+                            continue
+                        if record.get("request_id") != request_id:
+                            continue
+                        result = record.get("result")
+                        if result == "OP_COMPLETED":
+                            return (True, str(record.get("code") or "OP_COMPLETED"))
+                        if result in ("OP_FAILED", "OP_INTERRUPTED", "OP_SUPERSEDED"):
+                            rec_code = record.get("code", "UNKNOWN")
+                            return (False, f"{result}:{rec_code}")
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return (False, "WAIT_TIMEOUT")
+            self._stop.wait(min(0.02, remaining))
+
+    def request_prepare(
+        self,
+        wait: bool = True,
+        timeout_s: float = 20.0,
+        request_timeout_s: float = 2.0,
+    ) -> tuple[bool, str]:
+        """Move smoothly to standing stance (operator must support robot first).
+
+        When wait=True and the command starts a new prepare operation, blocks on
+        the caller thread (without stalling background sensor polling) until the
+        ESP32 reports OP_COMPLETED in async locomotion status.
+        """
+        pending = self._send_command(
+            "locomotion", "prepare", {}, timeout_s=request_timeout_s
+        )
+        if not pending.accepted:
+            return (False, pending.code)
+        if not wait or pending.code.startswith("ALREADY_"):
+            return (True, pending.code)
+        if pending.request_id is None:
+            return (False, "MISSING_REQUEST_ID")
+        return self._wait_for_operation_completion(
+            "prepare", pending.request_id, timeout_s=timeout_s
+        )
+
+    def request_confirm_on_floor(self, timeout_s: float = 2.0) -> tuple[bool, str]:
+        """Confirm robot placement on the floor (unlocks grounded stance & odometry)."""
+        pending = self._send_command(
+            "locomotion", "confirm_on_floor", {}, timeout_s=timeout_s
+        )
+        return (pending.accepted, pending.code)
+
+    def request_disable_pwm(self, timeout_s: float = 2.0) -> tuple[bool, str]:
+        """Disable servo PWM hold (operator must support robot first)."""
+        pending = self._send_command(
+            "locomotion", "disable_pwm", {}, timeout_s=timeout_s
+        )
+        return (pending.accepted, pending.code)
+
     def request_odometry_reset(self, timeout_s: float = 2.0) -> tuple[bool, str]:
         """Request ESP32 odometry/reset safely via the worker thread.
 
         Call while IDLE or at task entry (paired with ObstacleMemory.reset()).
         Returns (accepted, code), e.g. (True, "COMM_OK") or (False, "ODOM_NOT_ON_FLOOR").
         """
-        if self._stop.is_set() or not self.is_healthy:
-            return (False, "NOT_CONNECTED")
-        pending = _PendingCommand(module="odometry", command="reset", params={})
-        self._cmd_queue.put(pending)
-        if not pending.done.wait(timeout=max(0.0, float(timeout_s))):
-            return (False, "TIMEOUT")
+        pending = self._send_command("odometry", "reset", {}, timeout_s=timeout_s)
         return (pending.accepted, pending.code)
 
     # ------------------------------------------------------------------
@@ -311,14 +417,31 @@ class Esp32Interface:
                 cmd = self._cmd_queue.get_nowait()
             except queue.Empty:
                 return
-            reply = self._client.request(cmd.module, cmd.command, cmd.params)
+            try:
+                reply = self._client.request(cmd.module, cmd.command, cmd.params)
+            except Exception:
+                cmd.accepted = False
+                cmd.code = "LINK_LOST"
+                cmd.done.set()
+                raise
+
             t_rx = self._clock()
             accepted = bool(reply.get("accepted", False))
             code = str(reply.get("code", "UNKNOWN"))
+            req_id = reply.get("id")
+            if isinstance(req_id, int) and not isinstance(req_id, bool):
+                cmd.request_id = req_id
+
             if accepted and cmd.module == "odometry" and cmd.command == "reset":
                 data = reply.get("data")
                 if isinstance(data, dict):
                     self._handle_odometry_data(data, t_rx)
+            elif (
+                accepted and cmd.module == "locomotion" and cmd.command == "disable_pwm"
+            ):
+                with self._lock:
+                    self._latest_odom = None
+
             cmd.accepted = accepted
             cmd.code = code
             cmd.done.set()
