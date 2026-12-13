@@ -119,6 +119,8 @@ def _format_pose(pose: dict[str, Any]) -> str:
 def _safe_stop_walking(client: Any, rep: TestReporter) -> None:
     try:
         client.set_motion(0.0, 0.0)
+    except KeyboardInterrupt:
+        rep.warn("Second Ctrl+C during set_motion(0, 0); continuing teardown.")
     except Exception as exc:
         rep.warn(f"set_motion(0, 0) during stop failed: {exc}")
     try:
@@ -130,6 +132,8 @@ def _safe_stop_walking(client: Any, rep: TestReporter) -> None:
         if "ALREADY_" not in code:
             client.wait_for_completion("stop", reply["id"], timeout_s=15.0)
         rep.info(f"Walking stopped cleanly ({code}).")
+    except KeyboardInterrupt:
+        rep.warn("Second Ctrl+C during locomotion/stop; continuing teardown.")
     except Exception as exc:
         rep.warn(f"Could not complete locomotion/stop: {exc}")
 
@@ -279,20 +283,33 @@ def _run(args: argparse.Namespace) -> int:
             "Support the robot on the stand (feet clear) with servo power ON.\n"
             "    Servos will move into standing stance."
         )
+        pwm_active = True
         prep = client.prepare()
+        prep_accepted = bool(prep.get("accepted"))
         prep_code = str(prep.get("code", "UNKNOWN"))
+        if not prep_accepted and prep_code in (
+            "NOT_CONNECTED",
+            "LOCO_NOT_ALLOWED",
+            "LOCO_ALREADY_DISABLED",
+        ):
+            pwm_active = False
         if not rep.check(
             "locomotion/prepare accepted",
-            bool(prep.get("accepted")),
+            prep_accepted,
             f"code={prep_code}",
         ):
             return rep.summary()
-        pwm_active = True
 
         if "ALREADY_" not in prep_code:
-            client.wait_for_completion(
+            record = client.wait_for_completion(
                 "prepare", prep["id"], timeout_s=args.prepare_timeout
             )
+            if not rep.check(
+                "locomotion/prepare reached OP_COMPLETED",
+                record.get("result") == "OP_COMPLETED",
+                f"record={record}",
+            ):
+                return rep.summary()
 
         prompt_enter(
             "Place the robot flat at your taped starting mark with clear floor space ahead."
@@ -403,7 +420,12 @@ def _run(args: argparse.Namespace) -> int:
     finally:
         if pwm_active:
             _safe_stop_walking(client, rep)
-            safe_disable_pwm(client, rep, prompt_operator=True)
+            try:
+                safe_disable_pwm(client, rep, prompt_operator=True)
+            except KeyboardInterrupt:
+                rep.warn("Second Ctrl+C during disable_pwm; closing link.")
+            except Exception as exc:
+                rep.warn(f"safe_disable_pwm failed: {exc}")
         client.close()
         rep.info("Serial link closed.")
 

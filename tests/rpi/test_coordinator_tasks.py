@@ -25,6 +25,8 @@ from rpi.coordinator.tasks import (
     TaskOutcome,
 )
 from rpi.navigation import AutonomousNavigator, NavigationConfig
+from rpi.navigation.goal_approach import GoalApproach
+from rpi.navigation.obstacle_avoidance import PivotPlan, VfhAvoidance
 from rpi.point_memory.point_cloud_memory import ObstacleMemory, ObstacleMemoryConfig
 
 
@@ -367,6 +369,109 @@ class TestManualTeleopTask(unittest.TestCase):
         task.exit()
         self.assertFalse(rx.started)
         self.assertEqual(rx.close_calls, 1)
+
+
+class TestGoalApproachAndVfhAvoidance(unittest.TestCase):
+    def test_blind_zone_entry_without_odom_times_out_cleanly(self) -> None:
+        cfg = NavigationConfig(
+            entry_debounce_frames=1,
+            t_lost_timeout_s=1.0,
+            cam_blind_trigger_m=0.27,
+            arrival_threshold_m=0.05,
+        )
+        ga = GoalApproach(cfg)
+
+        st0 = ga.update(
+            GoalObservation(detected=True, x=0.20, y=0.0, marker_id=1, timestamp=1.0),
+            odom_pose=None,
+            t_now=1.0,
+        )
+        self.assertTrue(st0.goal_active)
+        self.assertFalse(st0.goal_reached)
+
+        st1 = ga.update(GoalObservation.not_detected(1.5), odom_pose=None, t_now=1.5)
+        self.assertTrue(st1.goal_active)
+
+        st2 = ga.update(GoalObservation.not_detected(2.1), odom_pose=None, t_now=2.1)
+        self.assertFalse(st2.goal_active)
+        self.assertFalse(st2.goal_reached)
+
+    def test_blind_zone_odom_dropout_unlatches_and_times_out(self) -> None:
+        cfg = NavigationConfig(
+            entry_debounce_frames=1,
+            t_lost_timeout_s=1.0,
+            cam_blind_trigger_m=0.27,
+            arrival_threshold_m=0.05,
+        )
+        ga = GoalApproach(cfg)
+        p0 = OdomPose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+
+        st0 = ga.update(
+            GoalObservation(detected=True, x=0.20, y=0.0, marker_id=1, timestamp=1.0),
+            odom_pose=p0,
+            t_now=1.0,
+        )
+        self.assertTrue(st0.goal_active)
+
+        # With valid odometry past t_lost_timeout_s, blind zone still holds.
+        p1 = OdomPose(0.02, 0.0, 0.0, 0.0, 0.0, 0.0, 2.2)
+        st1 = ga.update(GoalObservation.not_detected(2.2), odom_pose=p1, t_now=2.2)
+        self.assertTrue(st1.goal_active)
+        self.assertFalse(st1.goal_reached)
+
+        # Dropping odometry to None unlatches the blind zone and times out cleanly.
+        st2 = ga.update(GoalObservation.not_detected(2.3), odom_pose=None, t_now=2.3)
+        self.assertFalse(st2.goal_active)
+        self.assertFalse(st2.goal_reached)
+
+    def test_blind_zone_with_valid_odom_reaches_goal_regression(self) -> None:
+        cfg = NavigationConfig(
+            entry_debounce_frames=1,
+            t_lost_timeout_s=1.0,
+            cam_blind_trigger_m=0.27,
+            arrival_threshold_m=0.05,
+        )
+        ga = GoalApproach(cfg)
+        p0 = OdomPose(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+
+        st0 = ga.update(
+            GoalObservation(detected=True, x=0.20, y=0.0, marker_id=1, timestamp=1.0),
+            odom_pose=p0,
+            t_now=1.0,
+        )
+        self.assertTrue(st0.goal_active)
+        self.assertFalse(st0.goal_reached)
+
+        # Past t_lost_timeout_s while camera is blind, odometry propagates goal forward.
+        p1 = OdomPose(0.10, 0.0, 0.0, 0.0, 0.0, 0.0, 2.2)
+        st1 = ga.update(GoalObservation.not_detected(2.2), odom_pose=p1, t_now=2.2)
+        self.assertTrue(st1.goal_active)
+        self.assertFalse(st1.goal_reached)
+        self.assertAlmostEqual(st1.distance_m, 0.10)
+
+        # Entering arrival_threshold_m completes approach.
+        p2 = OdomPose(0.17, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0)
+        st2 = ga.update(GoalObservation.not_detected(3.0), odom_pose=p2, t_now=3.0)
+        self.assertTrue(st2.goal_active)
+        self.assertTrue(st2.goal_reached)
+
+    def test_vfh_plan_pivot_without_odom_uses_blind_pivot_step(self) -> None:
+        cfg = NavigationConfig(
+            avoidance_phase=2,
+            odometry_shifting=True,
+            vfh_blind_pivot_step_deg=45.0,
+        )
+        plan = VfhAvoidance(cfg).plan_pivot(
+            PointCloud.empty(1.0),
+            odom_pose=None,
+            is_search_mode=False,
+            latched_sign=None,
+            billiard=None,
+        )
+        self.assertIsInstance(plan, PivotPlan)
+        self.assertAlmostEqual(plan.target_angle_rad or 0.0, math.radians(45.0))
+        self.assertEqual(plan.target_angle_rad, math.radians(45.0))
+        self.assertIsNone(plan.target_world_yaw)
 
 
 if __name__ == "__main__":

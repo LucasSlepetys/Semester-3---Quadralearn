@@ -177,12 +177,18 @@ def _run(args: argparse.Namespace) -> int:
         if args.floor:
             rep.section("4. Floor Odometry & Serialized Commands (--floor)")
             prompt_enter("Support the robot on the stand with feet clear for prepare()")
+            pwm_active = True
             ok, code = esp.request_prepare(wait=True, timeout_s=25.0)
+            if not ok and code in (
+                "NOT_CONNECTED",
+                "LOCO_NOT_ALLOWED",
+                "LOCO_ALREADY_DISABLED",
+            ):
+                pwm_active = False
             if not rep.check(
                 "request_prepare(wait=True) succeeded", ok, f"code={code}"
             ):
                 return rep.summary()
-            pwm_active = True
 
             prompt_enter("Place the robot flat on the floor for confirm_on_floor()")
             ok, code = esp.request_confirm_on_floor()

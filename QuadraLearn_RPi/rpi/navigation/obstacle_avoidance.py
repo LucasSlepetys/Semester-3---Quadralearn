@@ -418,7 +418,7 @@ class VfhAvoidance(_BaseAvoidance):
             if latched_sign is not None
             else self._choose_open_side_sign(point_cloud)
         )
-        if not self._config.odometry_shifting:
+        if not self._config.odometry_shifting or odom_pose is None:
             return PivotPlan(
                 turn_sign=turn_sign,
                 target_angle_rad=math.radians(self._config.vfh_blind_pivot_step_deg),

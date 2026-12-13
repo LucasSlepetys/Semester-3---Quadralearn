@@ -119,7 +119,7 @@ def _run(args: argparse.Namespace) -> int:
             return rep.summary()
         pwm_active = True
 
-        if prep_code.startswith("ALREADY_"):
+        if "ALREADY_" in prep_code:
             rep.info(f"Robot already prepared ({prep_code}); skipping wait.")
         else:
             rep.info(

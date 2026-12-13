@@ -113,9 +113,11 @@ class GoalApproach:
         self._gy = -x_p * sin_d + y_p * cos_d
 
     def _evaluate_arrival_and_timeout(
-        self, distance_m: float, fresh: bool, t_now: float
+        self, distance_m: float, fresh: bool, t_now: float, has_odom: bool = True
     ) -> None:
-        if distance_m <= self._config.cam_blind_trigger_m:
+        if not has_odom:
+            self._in_blind_zone = False
+        elif distance_m <= self._config.cam_blind_trigger_m:
             self._in_blind_zone = True
         elif fresh or distance_m > self._config.cam_blind_trigger_m + 0.05:
             self._in_blind_zone = False
@@ -164,7 +166,9 @@ class GoalApproach:
 
         distance_m = math.hypot(self._gx, self._gy)
         desired_yaw = math.atan2(self._gy, self._gx)
-        self._evaluate_arrival_and_timeout(distance_m, fresh, t_now)
+        self._evaluate_arrival_and_timeout(
+            distance_m, fresh, t_now, has_odom=(odom_pose is not None)
+        )
 
         return GoalStatus(
             goal_active=self._goal_active,

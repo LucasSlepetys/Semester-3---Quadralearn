@@ -102,6 +102,7 @@ class _PendingCommand:
     accepted: bool = False
     code: str = "NOT_EXECUTED"
     request_id: int | None = None
+    cancelled: bool = False
 
 
 class Esp32Interface:
@@ -178,9 +179,9 @@ class Esp32Interface:
 
     def start(self) -> None:
         """Connect RobotClient and start the background sensor polling thread."""
-        if self._thread is not None and self._thread.is_alive():
-            return
         with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
             self._healthy = False
             self._last_error = None
             self._last_motion_error = None
@@ -190,6 +191,7 @@ class Esp32Interface:
             self._last_odom_esp_us = None
             self._pending_motion = None
             self._last_sent_motion = None
+            self._fail_pending_commands_locked("STOPPED")
 
         try:
             self._client.connect()
@@ -199,28 +201,40 @@ class Esp32Interface:
             raise
 
         with self._lock:
+            self._fail_pending_commands_locked("STOPPED")
+            self._stop.clear()
             self._healthy = True
-
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._poll_loop, name="Esp32Interface", daemon=True
-        )
-        self._thread.start()
+            self._thread = threading.Thread(
+                target=self._poll_loop, name="Esp32Interface", daemon=True
+            )
+            self._thread.start()
 
     def stop(self) -> None:
         """Stop the polling thread, unblock pending commands, and close UART."""
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
-        self._fail_pending_commands("STOPPED")
+        with self._lock:
+            self._stop.set()
+            self._pending_motion = None
+            self._last_sent_motion = None
+            self._fail_pending_commands_locked("STOPPED")
+            thread = self._thread
+
         try:
-            self._client.close()
+            if thread is not None:
+                thread.join(timeout=0.5)
+                if thread.is_alive():
+                    try:
+                        self._client.close()
+                    finally:
+                        thread.join(timeout=2.0)
+                else:
+                    self._client.close()
+            else:
+                self._client.close()
         finally:
             with self._lock:
+                if thread is None or not thread.is_alive():
+                    self._thread = None
                 self._healthy = False
-                self._pending_motion = None
-                self._last_sent_motion = None
 
     def __enter__(self) -> Esp32Interface:
         self.start()
@@ -318,6 +332,8 @@ class Esp32Interface:
         if not (math.isfinite(fwd) and math.isfinite(yaw)):
             return
         with self._lock:
+            if self._stop.is_set() or not self._healthy:
+                return
             ref = (
                 self._pending_motion
                 if self._pending_motion is not None
@@ -351,14 +367,19 @@ class Esp32Interface:
             command=command,
             params={} if params is None else dict(params),
         )
-        if self._stop.is_set() or not self.is_healthy:
-            pending.accepted = False
-            pending.code = "NOT_CONNECTED"
-            return pending
-        self._cmd_queue.put(pending)
+        with self._lock:
+            if self._stop.is_set() or not self._healthy:
+                pending.accepted = False
+                pending.code = "NOT_CONNECTED"
+                return pending
+            self._cmd_queue.put(pending)
         if not pending.done.wait(timeout=max(0.0, float(timeout_s))):
-            pending.accepted = False
-            pending.code = "TIMEOUT"
+            with self._lock:
+                if pending.done.is_set():
+                    return pending
+                pending.cancelled = True
+                pending.accepted = False
+                pending.code = "TIMEOUT"
         return pending
 
     def _wait_for_operation_completion(
@@ -524,15 +545,20 @@ class Esp32Interface:
     # Worker thread & reply parsers
     # ------------------------------------------------------------------
 
-    def _fail_pending_commands(self, code: str) -> None:
+    def _fail_pending_commands_locked(self, code: str) -> None:
         while True:
             try:
                 cmd = self._cmd_queue.get_nowait()
             except queue.Empty:
                 return
-            cmd.accepted = False
-            cmd.code = code
-            cmd.done.set()
+            if not cmd.cancelled:
+                cmd.accepted = False
+                cmd.code = code
+                cmd.done.set()
+
+    def _fail_pending_commands(self, code: str) -> None:
+        with self._lock:
+            self._fail_pending_commands_locked(code)
 
     def _drain_commands(self) -> None:
         while not self._stop.is_set():
@@ -540,20 +566,28 @@ class Esp32Interface:
                 cmd = self._cmd_queue.get_nowait()
             except queue.Empty:
                 return
+            with self._lock:
+                if cmd.cancelled:
+                    continue
+                if self._stop.is_set():
+                    cmd.accepted = False
+                    cmd.code = "STOPPED"
+                    cmd.done.set()
+                    return
             try:
                 reply = self._client.request(cmd.module, cmd.command, cmd.params)
             except Exception:
-                cmd.accepted = False
-                cmd.code = "LINK_LOST"
-                cmd.done.set()
+                with self._lock:
+                    if not cmd.cancelled:
+                        cmd.accepted = False
+                        cmd.code = "LINK_LOST"
+                        cmd.done.set()
                 raise
 
             t_rx = self._clock()
             accepted = bool(reply.get("accepted", False))
             code = str(reply.get("code", "UNKNOWN"))
             req_id = reply.get("id")
-            if isinstance(req_id, int) and not isinstance(req_id, bool):
-                cmd.request_id = req_id
 
             if accepted and cmd.module == "odometry" and cmd.command == "reset":
                 data = reply.get("data")
@@ -567,9 +601,13 @@ class Esp32Interface:
                     self._pending_motion = None
                     self._last_sent_motion = None
 
-            cmd.accepted = accepted
-            cmd.code = code
-            cmd.done.set()
+            with self._lock:
+                if not cmd.cancelled:
+                    if isinstance(req_id, int) and not isinstance(req_id, bool):
+                        cmd.request_id = req_id
+                    cmd.accepted = accepted
+                    cmd.code = code
+                    cmd.done.set()
 
     def _flush_pending_motion(self) -> None:
         with self._lock:

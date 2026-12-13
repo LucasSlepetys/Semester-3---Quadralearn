@@ -15,7 +15,7 @@ import threading
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, Self
+from typing import Any
 
 __all__ = [
     "ALLOWED_TELEOP_KEYS",
@@ -115,7 +115,7 @@ class PCTeleopSender:
             except OSError:
                 pass
 
-    def __enter__(self) -> Self:
+    def __enter__(self) -> PCTeleopSender:
         self.connect()
         return self
 

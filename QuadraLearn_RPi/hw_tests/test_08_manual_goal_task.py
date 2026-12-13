@@ -171,10 +171,16 @@ def _run(args: argparse.Namespace) -> int:
 
         if not args.dry_run or use_odom:
             prompt_enter("Support robot on stand (feet clear) for prepare()")
+            pwm_active = True
             ok, code = esp.request_prepare(wait=True, timeout_s=25.0)
+            if not ok and code in (
+                "NOT_CONNECTED",
+                "LOCO_NOT_ALLOWED",
+                "LOCO_ALREADY_DISABLED",
+            ):
+                pwm_active = False
             if not rep.check("prepare() completed", ok, f"code={code}"):
                 return rep.summary()
-            pwm_active = True
 
             prompt_enter(
                 "Place robot flat on the floor with CLEAR SPACE ahead.\n"
@@ -250,6 +256,11 @@ def _run(args: argparse.Namespace) -> int:
             esp_state = (
                 str(st_pair[0].get("state", "UNKNOWN")) if st_pair else "UNKNOWN"
             )
+            if not esp.is_healthy:
+                rep.check(
+                    "ESP32 link remained healthy", False, f"last_error={esp.last_error}"
+                )
+                break
             if esp_state in ("STATE_FAULT_HOLD", "STATE_FAULT_STOPPING"):
                 rep.check("ESP32 remained fault-free", False, f"esp_state={esp_state}")
                 break
@@ -316,16 +327,31 @@ def _run(args: argparse.Namespace) -> int:
         if sender is not None:
             sender.close()
         if walking_active:
-            esp.request_stop(wait=True, timeout_s=15.0)
+            try:
+                ok, code = esp.request_stop(wait=True, timeout_s=15.0)
+                rep.info(f"request_stop -> accepted={ok}, code={code}")
+            except KeyboardInterrupt:
+                rep.warn("Second Ctrl+C during request_stop; continuing teardown.")
+            except Exception as exc:
+                rep.warn(f"request_stop failed during teardown: {exc}")
         if pwm_active:
             if sys.stdin.isatty():
                 try:
                     prompt_enter("Support robot before disabling servo PWM")
-                    esp.request_disable_pwm()
+                    ok, code = esp.request_disable_pwm()
+                    rep.info(f"request_disable_pwm -> accepted={ok}, code={code}")
                 except KeyboardInterrupt:
                     rep.warn("Second Ctrl+C; closing without disable_pwm.")
+                except Exception as exc:
+                    rep.warn(f"request_disable_pwm failed during teardown: {exc}")
             else:
-                esp.request_disable_pwm()
+                try:
+                    ok, code = esp.request_disable_pwm()
+                    rep.info(f"request_disable_pwm -> accepted={ok}, code={code}")
+                except KeyboardInterrupt:
+                    rep.warn("Second Ctrl+C; closing without disable_pwm.")
+                except Exception as exc:
+                    rep.warn(f"request_disable_pwm failed during teardown: {exc}")
         esp.stop()
         rep.info("All interfaces stopped cleanly.")
 

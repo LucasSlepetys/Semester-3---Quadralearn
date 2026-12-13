@@ -152,6 +152,7 @@ class CameraInterface:
         self._imu_pitch_rad = 0.0
         self._latest_goal: GoalObservation = GoalObservation.not_detected(0.0)
         self._latest_boundary: PointCloud = PointCloud.empty(0.0)
+        self._last_error: Optional[str] = None
 
         self._picam2: Optional[Picamera2] = None
         self._stop_event = threading.Event()
@@ -162,26 +163,32 @@ class CameraInterface:
         """Initialize PiCamera2, start background loop, and wait for the first processed frame."""
         if self._thread is not None and self._thread.is_alive():
             return
-        self._picam2 = Picamera2()
-        picam2 = self._picam2
-        assert picam2 is not None
-        cfg = picam2.create_video_configuration(
-            main={"size": (640, 480), "format": "RGB888"},
-            sensor={"output_size": (1640, 1232)},
-        )
-        assert self._picam2 is not None
-        self._picam2.configure(cfg)
-        self._picam2.start()
-        time.sleep(0.5)
+        with self._lock:
+            self._last_error = None
+        try:
+            self._picam2 = Picamera2()
+            picam2 = self._picam2
+            assert picam2 is not None
+            cfg = picam2.create_video_configuration(
+                main={"size": (640, 480), "format": "RGB888"},
+                sensor={"output_size": (1640, 1232)},
+            )
+            picam2.configure(cfg)
+            picam2.start()
+            time.sleep(0.5)
 
-        self._stop_event.clear()
-        self._first_frame_event.clear()
-        self._thread = threading.Thread(target=self._loop, daemon=True)
-        self._thread.start()
+            self._stop_event.clear()
+            self._first_frame_event.clear()
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
 
-        if not self._first_frame_event.wait(timeout=timeout_s):
+            if not self._first_frame_event.wait(timeout=timeout_s):
+                raise RuntimeError(
+                    "CameraInterface timed out waiting for the first frame."
+                )
+        except BaseException:
             self.stop()
-            raise RuntimeError("CameraInterface timed out waiting for the first frame.")
+            raise
 
     def stop(self) -> None:
         """Stop the background thread and release the camera cleanly."""
@@ -189,10 +196,17 @@ class CameraInterface:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
-        if self._picam2 is not None:
-            self._picam2.stop()
-            self._picam2.close()
-            self._picam2 = None
+        picam2 = self._picam2
+        self._picam2 = None
+        if picam2 is not None:
+            try:
+                picam2.stop()
+            except Exception:
+                pass
+            try:
+                picam2.close()
+            except Exception:
+                pass
 
     def __enter__(self) -> "CameraInterface":
         self.start()
@@ -221,6 +235,12 @@ class CameraInterface:
         """Non-blocking: return (GoalObservation, PointCloud) atomically."""
         with self._lock:
             return self._latest_goal, self._latest_boundary
+
+    @property
+    def last_error(self) -> Optional[str]:
+        """Non-blocking: return the latest capture/processing error, if any."""
+        with self._lock:
+            return self._last_error
 
     def _get_tilt_rad(self) -> Tuple[float, float]:
         if self.imu_provider is not None:
@@ -311,22 +331,28 @@ class CameraInterface:
     def _loop(self) -> None:
         while not self._stop_event.is_set():
             t0 = time.monotonic()
-            assert self._picam2 is not None
-            frame = self._picam2.capture_array()
-            ts = self.clock()
+            try:
+                picam2 = self._picam2
+                if picam2 is None:
+                    raise RuntimeError("Camera device is not initialized.")
+                frame = picam2.capture_array()
+                ts = self.clock()
 
-            roll_rad, pitch_rad = self._get_tilt_rad()
-            rot_mat = _body_rotation(pitch_rad, roll_rad)
+                roll_rad, pitch_rad = self._get_tilt_rad()
+                rot_mat = _body_rotation(pitch_rad, roll_rad)
 
-            goal = self._detect_aruco(frame, rot_mat, ts)
-            boundary = self._detect_boundary(frame, rot_mat, ts)
+                goal = self._detect_aruco(frame, rot_mat, ts)
+                boundary = self._detect_boundary(frame, rot_mat, ts)
 
-            with self._lock:
-                self._latest_goal = goal
-                self._latest_boundary = boundary
-            self._first_frame_event.set()
-
-            elapsed = time.monotonic() - t0
-            sleep_s = self.period_s - elapsed
-            if sleep_s > 0.0:
-                self._stop_event.wait(sleep_s)
+                with self._lock:
+                    self._latest_goal = goal
+                    self._latest_boundary = boundary
+                self._first_frame_event.set()
+            except Exception as exc:
+                with self._lock:
+                    self._last_error = f"{type(exc).__name__}: {exc}"
+            finally:
+                elapsed = time.monotonic() - t0
+                sleep_s = self.period_s - elapsed
+                if sleep_s > 0.0:
+                    self._stop_event.wait(sleep_s)

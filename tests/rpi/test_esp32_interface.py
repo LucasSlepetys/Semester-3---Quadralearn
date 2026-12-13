@@ -30,6 +30,7 @@ class FakeRobotClient:
 
     def __init__(self) -> None:
         self.connected = False
+        self.close_calls = 0
         self._lock = threading.Lock()
         self._next_id = 10
         self._imu_reply: dict[str, Any] = self._make_imu_reply(0.1, -0.05, 0.2)
@@ -240,6 +241,7 @@ class FakeRobotClient:
         self.connected = True
 
     def close(self) -> None:
+        self.close_calls += 1
         self.release_imu_pause()
         self.connected = False
 
@@ -781,6 +783,94 @@ class TestEsp32Interface(unittest.TestCase):
         count_after_stop = len(fake.motion_calls)
         esp.send_motion_command(MotionCommand(forward_m_s=0.012, turn_rad_s=0.030))
         self.assertEqual(len(fake.motion_calls), count_after_stop)
+
+    def test_timed_out_command_is_cancelled_and_never_dispatched(self) -> None:
+        fake = FakeRobotClient()
+        self.addCleanup(fake.release_imu_pause)
+        clock = FakeClock(800.0)
+        cfg = Esp32InterfaceConfig(
+            poll_hz=100.0, enable_imu=True, enable_odometry=False
+        )
+
+        with Esp32Interface(fake, config=cfg, clock=clock) as esp:
+            self.assertTrue(fake.pause_next_imu())
+            try:
+                ok, code = esp.request_set_motion(0.015, 0.0, timeout_s=0.02)
+            finally:
+                fake.release_imu_pause()
+
+            self.assertEqual((ok, code), (False, "TIMEOUT"))
+            self.assertTrue(fake.wait_for_imu_polls(2))
+            self.assertEqual(fake.requests_for("locomotion", "set_motion"), [])
+
+    def test_stop_unblocks_stalled_worker_and_clears_state(self) -> None:
+        fake = FakeRobotClient()
+        self.addCleanup(fake.release_imu_pause)
+        clock = FakeClock(900.0)
+        cfg = Esp32InterfaceConfig(
+            poll_hz=100.0, enable_imu=True, enable_odometry=False
+        )
+        esp = Esp32Interface(fake, config=cfg, clock=clock)
+        esp.start()
+
+        self.assertTrue(fake.pause_next_imu())
+        worker_thread = esp._thread
+        self.assertIsNotNone(worker_thread)
+        assert worker_thread is not None
+
+        t0 = time.monotonic()
+        esp.stop()
+        elapsed = time.monotonic() - t0
+
+        self.assertLess(elapsed, 1.5)
+        self.assertGreaterEqual(fake.close_calls, 1)
+        self.assertFalse(esp.is_healthy)
+        self.assertIsNone(esp._thread)
+        self.assertFalse(worker_thread.is_alive())
+
+    def test_no_leaked_commands_across_stop_and_restart(self) -> None:
+        fake = FakeRobotClient()
+        self.addCleanup(fake.release_imu_pause)
+        clock = FakeClock(1000.0)
+        cfg = Esp32InterfaceConfig(
+            poll_hz=100.0, enable_imu=True, enable_odometry=False
+        )
+        esp = Esp32Interface(fake, config=cfg, clock=clock)
+        esp.start()
+        self.addCleanup(esp.stop)
+
+        self.assertTrue(fake.pause_next_imu())
+        results: list[tuple[bool, str]] = []
+        caller = threading.Thread(
+            target=lambda: results.append(
+                esp.request_set_motion(0.015, 0.0, timeout_s=2.0)
+            ),
+            daemon=True,
+        )
+        caller.start()
+        self.assertTrue(_wait_until(lambda: not esp._cmd_queue.empty(), timeout_s=1.0))
+
+        esp.stop()
+        caller.join(timeout=1.5)
+        self.assertEqual(results, [(False, "STOPPED")])
+        self.assertTrue(esp._cmd_queue.empty())
+        self.assertEqual(fake.requests_for("locomotion", "set_motion"), [])
+
+        esp.start()
+        self.assertTrue(fake.wait_for_imu_polls(2))
+        self.assertEqual(fake.requests_for("locomotion", "set_motion"), [])
+
+    def test_get_lidar_cloud_returns_none_when_luna_disabled(self) -> None:
+        fake = FakeRobotClient()
+        clock = FakeClock(1100.0)
+        cfg = Esp32InterfaceConfig(
+            poll_hz=100.0, enable_imu=True, enable_odometry=False, enable_luna=False
+        )
+
+        with Esp32Interface(fake, config=cfg, clock=clock) as esp:
+            self.assertTrue(fake.wait_for_imu_polls(2))
+            self.assertIsNone(esp.get_lidar_cloud())
+            self.assertEqual(fake.requests_for("luna", "get_snapshot"), [])
 
 
 if __name__ == "__main__":

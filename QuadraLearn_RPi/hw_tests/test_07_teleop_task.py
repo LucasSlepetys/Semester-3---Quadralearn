@@ -89,8 +89,13 @@ def _safe_interface_teardown(
     esp, rep: TestReporter, *, walking: bool, pwm: bool
 ) -> None:
     if walking:
-        ok, code = esp.request_stop(wait=True, timeout_s=15.0)
-        rep.info(f"request_stop -> accepted={ok}, code={code}")
+        try:
+            ok, code = esp.request_stop(wait=True, timeout_s=15.0)
+            rep.info(f"request_stop -> accepted={ok}, code={code}")
+        except KeyboardInterrupt:
+            rep.warn("Second Ctrl+C during request_stop; continuing teardown.")
+        except Exception as exc:
+            rep.warn(f"request_stop failed during teardown: {exc}")
     if pwm:
         if sys.stdin.isatty():
             try:
@@ -99,8 +104,16 @@ def _safe_interface_teardown(
                 rep.info(f"request_disable_pwm -> accepted={ok}, code={code}")
             except KeyboardInterrupt:
                 rep.warn("Second Ctrl+C received; closing without disable_pwm.")
+            except Exception as exc:
+                rep.warn(f"request_disable_pwm failed during teardown: {exc}")
         else:
-            esp.request_disable_pwm()
+            try:
+                ok, code = esp.request_disable_pwm()
+                rep.info(f"request_disable_pwm -> accepted={ok}, code={code}")
+            except KeyboardInterrupt:
+                rep.warn("Second Ctrl+C received; closing without disable_pwm.")
+            except Exception as exc:
+                rep.warn(f"request_disable_pwm failed during teardown: {exc}")
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -152,10 +165,16 @@ def _run(args: argparse.Namespace) -> int:
 
         if not args.dry_run:
             prompt_enter("Support robot on stand (feet clear) for prepare()")
+            pwm_active = True
             ok, code = esp.request_prepare(wait=True, timeout_s=25.0)
+            if not ok and code in (
+                "NOT_CONNECTED",
+                "LOCO_NOT_ALLOWED",
+                "LOCO_ALREADY_DISABLED",
+            ):
+                pwm_active = False
             if not rep.check("prepare() completed", ok, f"code={code}"):
                 return rep.summary()
-            pwm_active = True
 
             prompt_enter("Place robot flat on the floor with clear space around it")
             ok, code = esp.request_confirm_on_floor()

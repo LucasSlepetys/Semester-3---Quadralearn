@@ -1,8 +1,8 @@
 # Search Algorithm
 
-The `search_algorithm` module controls autonomous exploration, obstacle avoidance, and goal approach for the robot. On every control-loop tick, it takes the current local `PointCloud`, optional `OdomPose`, and latest `GoalObservation`, and outputs a `MotionCommand` telling the robot how fast to move forward and turn.
+The `navigation` module controls autonomous exploration, obstacle avoidance, and goal approach for the robot. On every control-loop tick, it takes the current local `PointCloud`, optional `OdomPose`, and latest `GoalObservation`, and outputs a `MotionCommand` telling the robot how fast to move forward and turn.
 
-External code only needs to import from `rpi.search_algorithm` (`AutonomousNavigator`, `NavigationConfig`, and `NavState`). Goal tracking and obstacle avoidance are handled internally.
+External code only needs to import from `rpi.navigation` (`AutonomousNavigator`, `NavigationConfig`, and `NavState`). Goal tracking and obstacle avoidance are handled internally.
 
 ### Operating Modes & States
 
@@ -88,7 +88,7 @@ Stops navigation, returns to `INACTIVE`, and clears all internal tracking state 
 
 ```python
 import time
-from rpi.search_algorithm import AutonomousNavigator, NavigationConfig, NavState
+from rpi.navigation import AutonomousNavigator, NavigationConfig, NavState
 
 # 1. Initialize (use defaults, or pass a custom NavigationConfig)
 navigator = AutonomousNavigator(
