@@ -125,8 +125,8 @@ def _run(args: argparse.Namespace) -> int:
         SystemCoordinator,
     )
     from rpi.esp32_comm.esp32_interface import Esp32Interface
-    from rpi.pc_comm.teleop_receiver import RPiTeleopReceiver, TeleopReceiverConfig
     from rpi.pc_comm.telemetry_sender import RPiWifiSender, SenderConfig
+    from rpi.pc_comm.teleop_receiver import RPiTeleopReceiver, TeleopReceiverConfig
 
     rep = TestReporter(
         "Stage 7 — ManualTeleopTask via SystemCoordinator"

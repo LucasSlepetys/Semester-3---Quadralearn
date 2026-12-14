@@ -25,6 +25,7 @@ DEFAULT_CAM_HEIGHT_M = 0.095
 DEFAULT_CAM_PITCH_RAD = math.radians(32.0)  # Positive = tilted downward
 DEFAULT_CAM_ROLL_RAD = 0.0
 DEFAULT_CAM_X_OFFSET_M = 0.0  # Forward offset from body center
+DEFAULT_CAM_ROTATED_180 = True  # True when camera module is mounted upside down
 
 # --- DEFAULT RED TAPE CIELAB & FLOOR SAMPLING ---
 # OpenCV 8-bit LAB: L (0-255 brightness), a (128=neutral, >128=red), b (blue-yellow)
@@ -128,11 +129,13 @@ class CameraInterface:
         target_hz: float = 8.0,
         imu_provider: Optional[Callable[[], Tuple[float, float]]] = None,
         clock: Callable[[], float] = time.monotonic,
+        cam_rotated_180: bool = DEFAULT_CAM_ROTATED_180,
     ) -> None:
         self.cam_height_m = float(cam_height_m)
         self.cam_pitch_rad = float(cam_pitch_rad)
         self.cam_roll_rad = float(cam_roll_rad)
         self.cam_x_offset_m = float(cam_x_offset_m)
+        self.cam_rotated_180 = bool(cam_rotated_180)
         self.target_marker_id = target_marker_id
         self.period_s = 1.0 / max(1.0, float(target_hz))
         self.imu_provider = imu_provider
@@ -258,7 +261,7 @@ class CameraInterface:
     ) -> GoalObservation:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         corners, ids, _ = self._detector.detectMarkers(gray)
-        if ids is None:
+        if ids is None or len(ids) == 0 or len(corners) == 0:
             return GoalObservation.not_detected(ts)
 
         flat_ids = ids.flatten()
@@ -276,8 +279,14 @@ class CameraInterface:
             return GoalObservation.not_detected(ts)
 
         # OpenCV (+X right, +Y down, +Z fwd) -> Body (+X fwd, +Y left, +Z up)
+        # Flip X/Y signs when the camera module is mounted upside down (180 deg).
+        axis_sign = 1.0 if self.cam_rotated_180 else -1.0
         v_level = np.array(
-            [float(tvec[2][0]), -float(tvec[0][0]), -float(tvec[1][0])],
+            [
+                float(tvec[2][0]),
+                axis_sign * float(tvec[0][0]),
+                axis_sign * float(tvec[1][0]),
+            ],
             dtype=np.float64,
         )
         rel_b = rot_mat @ v_level
@@ -314,9 +323,13 @@ class CameraInterface:
         pts_arr = np.array(uv_samples, dtype=np.float32).reshape(-1, 1, 2)
         undist = cv2.undistortPoints(pts_arr, K, DIST).reshape(-1, 2)
 
+        axis_sign = 1.0 if self.cam_rotated_180 else -1.0
         floor_xy: List[Tuple[float, float]] = []
         for xn, yn in undist:
-            ray = rot_mat @ np.array([1.0, -float(xn), -float(yn)], dtype=np.float64)
+            ray = rot_mat @ np.array(
+                [1.0, axis_sign * float(xn), axis_sign * float(yn)],
+                dtype=np.float64,
+            )
             if ray[2] >= -0.05:
                 continue
             t = -self.cam_height_m / float(ray[2])
@@ -329,6 +342,7 @@ class CameraInterface:
         return PointCloud.from_xy(evenly_spaced, PointTag.BOUNDARY, ts)
 
     def _loop(self) -> None:
+        frames_done = 0
         while not self._stop_event.is_set():
             t0 = time.monotonic()
             try:
@@ -347,7 +361,9 @@ class CameraInterface:
                 with self._lock:
                     self._latest_goal = goal
                     self._latest_boundary = boundary
-                self._first_frame_event.set()
+                frames_done += 1
+                if frames_done >= 2:
+                    self._first_frame_event.set()
             except Exception as exc:
                 with self._lock:
                     self._last_error = f"{type(exc).__name__}: {exc}"

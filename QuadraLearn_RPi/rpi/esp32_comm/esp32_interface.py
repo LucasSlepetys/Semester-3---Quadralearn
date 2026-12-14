@@ -62,7 +62,7 @@ class Esp32InterfaceConfig:
 
     poll_hz: float = 15.0
     max_esp_age_us: int = 250_000
-    max_cache_age_s: float = 0.50
+    max_cache_age_s: float = 0.80
     enable_imu: bool = True
     enable_odometry: bool = True
     enable_luna: bool = False

@@ -9,6 +9,7 @@ Usage: robot = RobotClient('/dev/ttyUSB0'); robot.connect()
 Commands return the complete reply: check reply['accepted'] and reply['code'].
 Acceptance is not movement completion; use status or wait_for_completion().
 """
+
 import copy
 import json
 import queue
@@ -16,7 +17,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from .robot_link import RobotLink, REPLY_TIMEOUT_S
+from .robot_link import REPLY_TIMEOUT_S, RobotLink
 
 
 @dataclass
@@ -25,9 +26,9 @@ class _Call:
     command: str
     params: dict
     done: threading.Event = field(default_factory=threading.Event)
-    reply: dict = None
-    error: Exception = None
-    request_id: int = None
+    reply: dict = None  # type: ignore
+    error: Exception = None  # type: ignore
+    request_id: int = None  # type: ignore
 
 
 class RobotClient:
@@ -57,27 +58,29 @@ class RobotClient:
     def connect(self):
         """Open UART, learn firmware timing, start heartbeats and read status."""
         if self._thread and self._thread.is_alive():
-            raise RuntimeError('Already connected.')
+            raise RuntimeError("Already connected.")
         self._link.connect(self.port_name, self.baud)
         self._error = None
         self._status = {}
         self._status_at = 0.0
         self._heartbeat_s = None
         self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name='QuadraLearn UART', daemon=True)
+        self._thread = threading.Thread(
+            target=self._run, name="QuadraLearn UART", daemon=True
+        )
         self._thread.start()
         try:
-            reply = self.request('system', 'get_info')
-            if not reply['accepted']:
-                raise RuntimeError(reply['code'])
-            self.info = reply['info']
-            interval = self.info['heartbeat_interval_us'] / 1e6
-            timeout = self.info['heartbeat_timeout_us'] / 1e6
+            reply = self.request("system", "get_info")
+            if not reply["accepted"]:
+                raise RuntimeError(reply["code"])
+            self.info = reply["info"]
+            interval = self.info["heartbeat_interval_us"] / 1e6
+            timeout = self.info["heartbeat_timeout_us"] / 1e6
             if not 0 < interval < timeout:
-                raise ValueError('Firmware advertised invalid heartbeat timing.')
-            reply = self.request('system', 'heartbeat')
-            if not reply['accepted']:
-                raise RuntimeError(reply['code'])
+                raise ValueError("Firmware advertised invalid heartbeat timing.")
+            reply = self.request("system", "heartbeat")
+            if not reply["accepted"]:
+                raise RuntimeError(reply["code"])
             self._heartbeat_s = interval
             self.get_status()
         except Exception:
@@ -100,7 +103,9 @@ class RobotClient:
         if self._error:
             raise ConnectionError(str(self._error)) from self._error
         if self._stop.is_set() or not self._thread or not self._thread.is_alive():
-            raise ConnectionError('Connect first; no commands are replayed after reconnecting.')
+            raise ConnectionError(
+                "Connect first; no commands are replayed after reconnecting."
+            )
 
     def request(self, module, command, params=None):
         """Send one request and return its matching reply (including rejections).
@@ -110,19 +115,33 @@ class RobotClient:
         that handler exists, the firmware returns COMM_UNKNOWN_MODULE.
         """
         if not isinstance(module, str) or not 1 <= len(module) <= 32:
-            raise ValueError('module must be a nonempty string of at most 32 characters.')
+            raise ValueError(
+                "module must be a nonempty string of at most 32 characters."
+            )
         if not isinstance(command, str) or not 1 <= len(command) <= 40:
-            raise ValueError('command must be a nonempty string of at most 40 characters.')
+            raise ValueError(
+                "command must be a nonempty string of at most 40 characters."
+            )
         if params is not None and not isinstance(params, dict):
-            raise ValueError('params must be a dictionary.')
+            raise ValueError("params must be a dictionary.")
         # Freeze caller data and reject NaN before it reaches the worker.
-        params = json.loads(json.dumps({} if params is None else params, allow_nan=False))
-        envelope = dict(version=1, type='request', id=4294967295,
-                        module=module, command=command, params=params)
-        if len((json.dumps(envelope, separators=(',', ':')) + '\n').encode()) > 1024:
-            raise ValueError('Request exceeds the ESP32 input capacity.')
+        params = json.loads(
+            json.dumps({} if params is None else params, allow_nan=False)
+        )
+        envelope = {
+            "version": 1,
+            "type": "request",
+            "id": 4294967295,
+            "module": module,
+            "command": command,
+            "params": params,
+        }
+        if len((json.dumps(envelope, separators=(",", ":")) + "\n").encode()) > 1024:
+            raise ValueError("Request exceeds the ESP32 input capacity.")
         if not self._request_lock.acquire(blocking=False):
-            raise RuntimeError('Another request is waiting for its reply; send commands sequentially.')
+            raise RuntimeError(
+                "Another request is waiting for its reply; send commands sequentially."
+            )
         try:
             self._check_connected()
             call = _Call(module, command, params)
@@ -130,7 +149,9 @@ class RobotClient:
             # Allow for an in-flight heartbeat plus this request's own deadline.
             if not call.done.wait(2 * REPLY_TIMEOUT_S + 1):
                 self.close()  # Cancel any unsent work; never leave a delayed motion request.
-                raise TimeoutError('No reply. Connection closed; read status after reconnecting.')
+                raise TimeoutError(
+                    "No reply. Connection closed; read status after reconnecting."
+                )
             if call.error:
                 raise ConnectionError(str(call.error)) from call.error
             return call.reply
@@ -138,12 +159,14 @@ class RobotClient:
             self._request_lock.release()
 
     def _remember_status(self, message):
-        if message.get('module') != 'locomotion' or 'status' not in message:
+        if message.get("module") != "locomotion" or "status" not in message:
             return
-        status = message['status']
+        status = message["status"]
         with self._state_lock:
-            if self._status and status.get('boot_id') != self._status.get('boot_id'):
-                raise ConnectionError('ESP32 restarted. Reconnect and inspect status; nothing was retried.')
+            if self._status and status.get("boot_id") != self._status.get("boot_id"):
+                raise ConnectionError(
+                    "ESP32 restarted. Reconnect and inspect status; nothing was retried."
+                )
             self._status = status
             self._status_at = time.monotonic()
 
@@ -154,20 +177,26 @@ class RobotClient:
             while not self._stop.is_set():
                 for message in self._link.poll():
                     self._remember_status(message)
-                    if message.get('type') != 'reply':
+                    if message.get("type") != "reply":
                         continue
-                    if active and message['id'] == active.request_id:
+                    if active and message["id"] == active.request_id:
                         active.reply = message
                         active.done.set()
                         active = None
-                    elif message.get('request_command') == 'heartbeat' and not message['accepted']:
-                        raise ConnectionError('Heartbeat rejected: ' + message['code'])
+                    elif (
+                        message.get("request_command") == "heartbeat"
+                        and not message["accepted"]
+                    ):
+                        raise ConnectionError("Heartbeat rejected: " + message["code"])
                 if self._link.pending is None and not self._stop.is_set():
                     now = time.monotonic()
-                    due = self._heartbeat_s and now - self._last_heartbeat >= self._heartbeat_s
-                    #A slow reply must not cause endless heartbeats ahead of user work.
+                    due = (
+                        self._heartbeat_s
+                        and now - self._last_heartbeat >= self._heartbeat_s
+                    )
+                    # A slow reply must not cause endless heartbeats ahead of user work.
                     if due and (not last_was_heartbeat or self._calls.empty()):
-                        self._link.request('system', 'heartbeat')
+                        self._link.request("system", "heartbeat")
                         self._last_heartbeat = now
                         last_was_heartbeat = True
                     else:
@@ -176,9 +205,14 @@ class RobotClient:
                         except queue.Empty:
                             active = None
                         if active:
-                            sent = self._link.request(active.module, active.command, active.params)
-                            active.request_id = sent['id']
-                            last_was_heartbeat = (active.module, active.command) == ('system', 'heartbeat')
+                            sent = self._link.request(
+                                active.module, active.command, active.params
+                            )
+                            active.request_id = sent["id"]
+                            last_was_heartbeat = (active.module, active.command) == (
+                                "system",
+                                "heartbeat",
+                            )
                             if last_was_heartbeat:
                                 self._last_heartbeat = now
                 self._stop.wait(0.005)
@@ -187,7 +221,7 @@ class RobotClient:
         finally:
             self._stop.set()
             self._link.close()
-            error = self._error or ConnectionError('Connection closed.')
+            error = self._error or ConnectionError("Connection closed.")
             if active:
                 active.error = error
                 active.done.set()
@@ -216,48 +250,53 @@ class RobotClient:
         while time.monotonic() < deadline:
             self._check_connected()
             status, _ = self.latest_status()
-            records = status.get('command', {}).get(command, {})
-            for name in ('latest', 'last_finished'):
+            records = status.get("command", {}).get(command, {})
+            for name in ("latest", "last_finished"):
                 record = records.get(name, {})
-                if record.get('request_id') != request_id:
+                if record.get("request_id") != request_id:
                     continue
-                result = record.get('result')
-                if result == 'OP_COMPLETED':
+                result = record.get("result")
+                if result == "OP_COMPLETED":
                     return record
-                if result in ('OP_FAILED', 'OP_INTERRUPTED', 'OP_SUPERSEDED'):
+                if result in ("OP_FAILED", "OP_INTERRUPTED", "OP_SUPERSEDED"):
                     raise RuntimeError(f"{command}: {result} / {record.get('code')}")
             self._stop.wait(0.02)
-        raise TimeoutError(f'{command} did not finish in time. It may still be active; inspect status.')
+        raise TimeoutError(
+            f"{command} did not finish in time. It may still be active; inspect status."
+        )
 
     # These methods use the same production functions as the existing robot UI.
     def get_status(self):
         """Return reply['status']: state, readiness, problems and operation progress."""
-        return self.request('locomotion', 'get_status')
+        return self.request("locomotion", "get_status")
 
     def prepare(self):
         """Operator supports robot first. Move smoothly to its configured stance."""
-        return self.request('locomotion', 'prepare')
+        return self.request("locomotion", "prepare")
 
     def confirm_on_floor(self):
         """Operator confirms placement on the floor after preparation completes."""
-        return self.request('locomotion', 'confirm_on_floor')
+        return self.request("locomotion", "confirm_on_floor")
 
     def set_motion(self, forward_m_s, yaw_rate_rad_s):
         """Signed m/s (+forward), rad/s (+left turn). Zero lands without re-centring."""
-        return self.request('locomotion', 'set_motion',
-                            dict(forward_m_s=forward_m_s, yaw_rate_rad_s=yaw_rate_rad_s))
+        return self.request(
+            "locomotion",
+            "set_motion",
+            {"forward_m_s": forward_m_s, "yaw_rate_rad_s": yaw_rate_rad_s},
+        )
 
     def start(self):
         """Enable walking with the latest motion request, if firmware is ready."""
-        return self.request('locomotion', 'start')
+        return self.request("locomotion", "start")
 
     def stop(self):
         """Land and restore nominal stance; a new Start is required afterwards."""
-        return self.request('locomotion', 'stop')
+        return self.request("locomotion", "stop")
 
     def disable_pwm(self):
         """Explicit operator action only; support robot before removing servo hold."""
-        return self.request('locomotion', 'disable_pwm')
+        return self.request("locomotion", "disable_pwm")
 
     def get_feedback(self):
         """reply['data']['joint'][leg][joint]: value_rad, quality and age_us.
@@ -265,7 +304,7 @@ class RobotClient:
         Use only quality == 'VALID' and non-null age_us within your allowed age.
         age_us is at ESP32 reply creation; also account for transport/caching time.
         """
-        return self.request('feedback', 'get_snapshot')
+        return self.request("feedback", "get_snapshot")
 
     def get_imu(self):
         """reply['data']: robot-frame roll/pitch/yaw [rad], gyro [rad/s], quality/age.
@@ -274,7 +313,7 @@ class RobotClient:
         A changed reference_epoch means yaw continuity must be re-established.
         Each needed reading must have quality 'VALID' and an acceptable age_us.
         """
-        return self.request('imu', 'get_snapshot')
+        return self.request("imu", "get_snapshot")
 
     def get_foot_positions(self, leg=None, max_age_us=250000):
         """Measured FK in B, metres, foot-ball CENTRE (not contact/world position).
@@ -282,7 +321,7 @@ class RobotClient:
         leg=None returns all four; otherwise FL/FR/RL/RR. This age limit is the
         consumer's policy, not a robot setting. Check each foot's valid/code.
         """
-        params = dict(max_age_us=max_age_us)
+        params = {"max_age_us": max_age_us}
         if leg is not None:
-            params['leg'] = leg
-        return self.request('kinematics', 'get_foot_positions', params)
+            params["leg"] = leg
+        return self.request("kinematics", "get_foot_positions", params)

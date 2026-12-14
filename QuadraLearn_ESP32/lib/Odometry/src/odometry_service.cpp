@@ -8,6 +8,7 @@
 static const uint64_t ODOM_MAX_SENSOR_AGE_US = 250000ULL;
 static const uint64_t ODOM_UPDATE_PERIOD_US = 20000ULL; /* Match 50 Hz IMU/locomotion rate. */
 static const double ODOM_SVC_PI = 3.14159265358979323846;
+static const uint64_t ODOM_TOUCHDOWN_SETTLE_US = 120000ULL; /* Wait for servo + RC filter to settle before anchoring. */
 
 typedef struct
 {
@@ -15,12 +16,14 @@ typedef struct
     int has_reset;
     int prev_floor_confirmed;
     uint32_t last_boot_id;
-    uint32_t last_loco_update_seq;
+    LegPhase last_leg_phase[LEG_COUNT];
+    uint32_t last_leg_transition[LEG_COUNT];
     uint32_t last_imu_epoch;
     double imu_yaw_offset_rad;
     double last_raw_imu_yaw_rad;
     uint64_t last_tick_us;
     OdometrySnapshot snapshot;
+    uint64_t touchdown_settle_until_us[LEG_COUNT];
 } OdometryServiceState;
 
 static OdometryServiceState g_svc;
@@ -55,6 +58,13 @@ static int build_core_input(const JointFeedbackSnapshot *feedback,
         return 0;
     }
 
+    int stance_count = 0;
+    for (int l = 0; l < LEG_COUNT; ++l)
+    {
+        if (walking->leg[l].valid && walking->leg[l].phase == PHASE_STANCE)
+            stance_count++;
+    }
+
     for (int l = 0; l < LEG_COUNT; ++l)
     {
         if (!walking->leg[l].valid)
@@ -78,7 +88,11 @@ static int build_core_input(const JointFeedbackSnapshot *feedback,
         out->foot_pos_body_m[l][0] = foot[0];
         out->foot_pos_body_m[l][1] = foot[1];
         out->foot_pos_body_m[l][2] = foot[2];
-        out->leg_is_swing[l] = (walking->leg[l].phase == PHASE_SWING) ? 1 : 0;
+        int settling = (!use_raw_yaw &&
+                        stance_count == LEG_COUNT &&
+                        walking->leg[l].phase == PHASE_STANCE &&
+                        now_us < g_svc.touchdown_settle_until_us[l]);
+        out->leg_is_swing[l] = (walking->leg[l].phase == PHASE_SWING || settling) ? 1 : 0;
         out->transition_count[l] = walking->leg[l].transition_count;
     }
 
@@ -138,7 +152,12 @@ static OdometryResetResult perform_reset(const JointFeedbackSnapshot *feedback,
     g_svc.has_reset = 1;
     g_svc.prev_floor_confirmed = 1;
     g_svc.last_boot_id = walking->boot_id;
-    g_svc.last_loco_update_seq = walking->update_seq;
+    for (int l = 0; l < LEG_COUNT; ++l)
+    {
+        g_svc.last_leg_phase[l] = walking->leg[l].phase;
+        g_svc.last_leg_transition[l] = walking->leg[l].transition_count;
+        g_svc.touchdown_settle_until_us[l] = 0ULL;
+    }
     g_svc.last_imu_epoch = imu->reference_epoch;
     g_svc.imu_yaw_offset_rad = 0.0;
     g_svc.last_raw_imu_yaw_rad = imu->yaw.value_rad;
@@ -157,11 +176,11 @@ int odometry_service_initialize(void)
     g_svc.snapshot.quality = MEASUREMENT_UNAVAILABLE;
     g_svc.snapshot.status = ODOM_SVC_UNINITIALIZED;
 
-    /* Typical bench tuning constants from ODOMETRY_INTERFACE.md. */
+    /* Bench tuning constants paced at 50 Hz: trust BNO085 Game Rotation Vector during turns; legs only bound long-term drift. */
     OdomCoreConfig cfg;
-    cfg.foot_pos_variance_m2 = 1.0e-4;
-    cfg.imu_yaw_process_noise_rad2 = 1.0e-4;
-    cfg.yaw_variance_floor_rad2 = 1.0e-5;
+    cfg.foot_pos_variance_m2 = 4.0e-4;
+    cfg.imu_yaw_process_noise_rad2 = 1.0e-9;
+    cfg.yaw_variance_floor_rad2 = 1.0e-8;
     cfg.min_stance_spread = 1.0e-3;
     cfg.slip_residual_threshold_m = 0.02;
     cfg.slip_variance_inflation = 1.0e4;
@@ -203,10 +222,41 @@ void odometry_service_update(const JointFeedbackSnapshot *feedback,
         return;
     }
 
-    int seq_changed = (walking->update_seq != g_svc.last_loco_update_seq);
+    int leg_event = 0;
+    for (int l = 0; l < LEG_COUNT; ++l)
+    {
+        if (walking->leg[l].phase != g_svc.last_leg_phase[l] ||
+            walking->leg[l].transition_count != g_svc.last_leg_transition[l])
+        {
+            leg_event = 1;
+            break;
+        }
+    }
     int time_due = (now_us >= g_svc.last_tick_us) && ((now_us - g_svc.last_tick_us) >= ODOM_UPDATE_PERIOD_US);
-    if (!seq_changed && !time_due)
+    if (!leg_event && !time_due)
         return;
+
+    int stance_count = 0;
+    for (int l = 0; l < LEG_COUNT; ++l)
+    {
+        if (walking->leg[l].phase == PHASE_STANCE)
+            stance_count++;
+    }
+    for (int l = 0; l < LEG_COUNT; ++l)
+    {
+        if (walking->leg[l].phase == PHASE_SWING)
+        {
+            g_svc.touchdown_settle_until_us[l] = 0ULL;
+        }
+        else if (walking->leg[l].phase == PHASE_STANCE &&
+                 (g_svc.last_leg_phase[l] == PHASE_SWING ||
+                  walking->leg[l].transition_count != g_svc.last_leg_transition[l]) &&
+                 g_svc.touchdown_settle_until_us[l] == 0ULL)
+        {
+            g_svc.touchdown_settle_until_us[l] =
+                (stance_count == LEG_COUNT) ? (now_us + ODOM_TOUCHDOWN_SETTLE_US) : 0ULL;
+        }
+    }
 
     OdomCoreInput in;
     if (!build_core_input(feedback, imu, walking, now_us, 0, &in))
@@ -217,7 +267,13 @@ void odometry_service_update(const JointFeedbackSnapshot *feedback,
 
     OdomCoreStatus st = odom_core_update(&in);
     g_svc.last_tick_us = now_us;
-    g_svc.last_loco_update_seq = walking->update_seq;
+    for (int l = 0; l < LEG_COUNT; ++l)
+    {
+        g_svc.last_leg_phase[l] = walking->leg[l].phase;
+        g_svc.last_leg_transition[l] = walking->leg[l].transition_count;
+        if (now_us >= g_svc.touchdown_settle_until_us[l])
+            g_svc.touchdown_settle_until_us[l] = 0ULL;
+    }
     g_svc.last_raw_imu_yaw_rad = imu->yaw.value_rad;
 
     if (st == ODOM_CORE_OK)
