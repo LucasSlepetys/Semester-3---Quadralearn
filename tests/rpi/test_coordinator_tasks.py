@@ -474,5 +474,198 @@ class TestGoalApproachAndVfhAvoidance(unittest.TestCase):
         self.assertIsNone(plan.target_world_yaw)
 
 
+class TestPass2ConfigYawAndBlockedApproach(unittest.TestCase):
+    def test_robot_config_defaults_match_esp32_cad_geometry(self) -> None:
+        from rpi.config import (
+            DEFAULT_BIND_IP,
+            DEFAULT_CMD_PORT,
+            DEFAULT_PC_IP,
+            DEFAULT_TELEMETRY_PORT,
+            DEFAULT_TELEOP_PORT,
+            CameraConfig,
+            RobotConfig,
+        )
+
+        cfg = RobotConfig()
+        self.assertAlmostEqual(cfg.camera.cam_height_m, 0.1932)
+        self.assertAlmostEqual(cfg.camera.cam_x_offset_m, 0.1687)
+        self.assertAlmostEqual(cfg.navigation.front_edge_offset_m, 0.21)
+        self.assertAlmostEqual(cfg.navigation.robot_half_width_m, 0.135)
+        self.assertAlmostEqual(cfg.navigation.hard_stop_m, 0.10)
+        self.assertAlmostEqual(cfg.navigation.phase1_stop_dist_m, 0.20)
+        self.assertAlmostEqual(cfg.navigation.phase1_resume_dist_m, 0.30)
+        self.assertAlmostEqual(cfg.navigation.cam_blind_trigger_m, 0.35)
+        self.assertAlmostEqual(cfg.navigation.arrival_threshold_m, 0.20)
+        self.assertAlmostEqual(cfg.navigation.goal_blocked_arrival_m, 0.25)
+        self.assertEqual(cfg.initial_mode, "idle")
+        self.assertEqual(cfg.cmd_bind_ip, DEFAULT_BIND_IP)
+        self.assertEqual(cfg.cmd_port, DEFAULT_CMD_PORT)
+        self.assertEqual(cfg.teleop_receiver.port, DEFAULT_TELEOP_PORT)
+        assert cfg.telemetry is not None
+        self.assertEqual(cfg.telemetry.pc_ip, DEFAULT_PC_IP)
+        self.assertEqual(cfg.telemetry.port, DEFAULT_TELEMETRY_PORT)
+
+        with self.assertRaises(ValueError):
+            CameraConfig(min_range_m=1.2, max_range_m=1.0)
+        with self.assertRaises(ValueError):
+            RobotConfig(initial_mode="invalid")
+
+    def test_straight_line_odom_yaw_compensation_phase1_and_phase2(self) -> None:
+        for phase in (1, 2):
+            with self.subTest(phase=phase):
+                nav = AutonomousNavigator(
+                    NavigationConfig(
+                        avoidance_phase=phase,
+                        scan_duration_s=0.0,
+                        enable_yaw_compensation=True,
+                        use_billiard_sweep=(phase == 2),
+                    )
+                )
+                nav.start()
+                p0 = OdomPose(0.0, 0.0, 0.15, 0.0, 0.0, 0.0, 1.0)
+                cmd0 = nav.step(PointCloud.empty(1.0), p0, None, {"cam": 1.0}, 1.0)
+                self.assertGreater(cmd0.forward_m_s, 0.0)
+                self.assertAlmostEqual(cmd0.turn_rad_s, 0.0)
+
+                # CCW drift (+0.08 rad) -> corrective CW turn (< 0).
+                p_drift = OdomPose(0.02, 0.0, 0.15, 0.0, 0.0, 0.08, 1.1)
+                cmd_corr = nav.step(
+                    PointCloud.empty(1.1), p_drift, None, {"cam": 1.1}, 1.1
+                )
+                self.assertGreater(cmd_corr.forward_m_s, 0.0)
+                self.assertLess(cmd_corr.turn_rad_s, 0.0)
+
+                # Missing odom -> zero turn.
+                cmd_no_odom = nav.step(
+                    PointCloud.empty(1.2), None, None, {"cam": 1.2}, 1.2
+                )
+                self.assertAlmostEqual(cmd_no_odom.turn_rad_s, 0.0)
+
+                # Disabled yaw compensation -> zero turn even with drifted odom & billiard on.
+                nav.stop()
+                nav.reconfigure(enable_yaw_compensation=False)
+                nav.start()
+                nav.step(PointCloud.empty(2.0), p0, None, {"cam": 2.0}, 2.0)
+                cmd_off = nav.step(
+                    PointCloud.empty(2.1), p_drift, None, {"cam": 2.1}, 2.1
+                )
+                self.assertGreater(cmd_off.forward_m_s, 0.0)
+                self.assertAlmostEqual(cmd_off.turn_rad_s, 0.0)
+
+    def test_blocked_approach_stops_cleanly_without_pivoting(self) -> None:
+        # Obstacle at x=0.25 m is inside r_hard = 0.21 + 0.10 = 0.31 m.
+        wall = PointCloud.from_xy(np.array([[0.25, 0.0]]), PointTag.OBSTACLE, 1.0)
+        for phase in (1, 2):
+            with self.subTest(phase=phase, case="within_blocked_arrival"):
+                nav = AutonomousNavigator(
+                    NavigationConfig(
+                        avoidance_phase=phase,
+                        scan_duration_s=0.0,
+                        entry_debounce_frames=1,
+                    )
+                )
+                nav.start()
+                goal = GoalObservation(True, x=0.22, y=0.0, marker_id=1, timestamp=1.0)
+                cmd = nav.step(wall, None, goal, {"cam": 1.0}, 1.0)
+                self.assertEqual(nav.state, NavState.GOAL_REACHED)
+                self.assertEqual(cmd.forward_m_s, 0.0)
+                self.assertEqual(cmd.turn_rad_s, 0.0)
+                self.assertEqual(nav.get_debug_state()["motion_phase"], "DRIVING")
+
+            with self.subTest(phase=phase, case="beyond_blocked_arrival_holds"):
+                nav = AutonomousNavigator(
+                    NavigationConfig(
+                        avoidance_phase=phase,
+                        scan_duration_s=0.0,
+                        entry_debounce_frames=1,
+                    )
+                )
+                nav.start()
+                goal = GoalObservation(True, x=0.50, y=0.0, marker_id=1, timestamp=1.0)
+                cmd = nav.step(wall, None, goal, {"cam": 1.0}, 1.0)
+                self.assertEqual(nav.state, NavState.APPROACH)
+                self.assertEqual(cmd.forward_m_s, 0.0)
+                self.assertEqual(cmd.turn_rad_s, 0.0)
+                self.assertEqual(nav.get_debug_state()["motion_phase"], "DRIVING")
+
+    def test_timed_walk_yaw_stabilization_and_pure_turn_prefers_odom_yaw(self) -> None:
+        task = ManualGoalTask()
+        p0 = OdomPose(0.0, 0.0, 0.15, 0.0, 0.0, 0.0, 10.0)
+        req_timed = TaskRequest.start(SystemState.MANUAL_GOAL, duration_s=2.0)
+        task.enter(req_timed, _make_sensors(10.0, odom_pose=p0))
+
+        # Drifted +0.10 rad CCW -> corrective CW turn (< 0) while walking forward.
+        p_drift = OdomPose(0.01, 0.0, 0.15, 0.0, 0.0, 0.10, 10.5)
+        r_mid = task.step(_make_sensors(10.5, odom_pose=p_drift))
+        self.assertEqual(r_mid.outcome, TaskOutcome.RUNNING)
+        self.assertGreater(r_mid.command.forward_m_s, 0.0)
+        self.assertLess(r_mid.command.turn_rad_s, 0.0)
+
+        # Missing odom falls back to 0.0 turn without faulting.
+        r_no_odom = task.step(_make_sensors(11.0, odom_pose=None))
+        self.assertEqual(r_no_odom.outcome, TaskOutcome.RUNNING)
+        self.assertAlmostEqual(r_no_odom.command.turn_rad_s, 0.0)
+
+        r_done = task.step(_make_sensors(12.0, odom_pose=p_drift))
+        self.assertEqual(r_done.outcome, TaskOutcome.COMPLETED)
+
+        # Pure turn with use_odometry=False and use_odom_yaw=None prefers closed-loop odom yaw.
+        req_turn = TaskRequest.start(
+            SystemState.MANUAL_GOAL, angle_rad=0.50, use_odometry=False
+        )
+        task.enter(req_turn, _make_sensors(20.0, odom_pose=p0))
+        r_t1 = task.step(
+            _make_sensors(20.2, odom_pose=OdomPose(0.0, 0.0, 0.15, 0.0, 0.0, 0.25, 20.2))
+        )
+        self.assertEqual(r_t1.outcome, TaskOutcome.RUNNING)
+        # Completes at t=20.4s (< 8.3s open-loop duration) once odom reaches 0.50 rad.
+        r_t2 = task.step(
+            _make_sensors(20.4, odom_pose=OdomPose(0.0, 0.0, 0.15, 0.0, 0.0, 0.50, 20.4))
+        )
+        self.assertEqual(r_t2.outcome, TaskOutcome.COMPLETED)
+
+        # Explicitly requiring odom yaw when odom is missing -> FAULT.
+        req_req = TaskRequest.start(
+            SystemState.MANUAL_GOAL, angle_rad=0.50, use_odom_yaw=True
+        )
+        task.enter(req_req, _make_sensors(30.0, odom_pose=None))
+        self.assertEqual(
+            task.step(_make_sensors(30.1, odom_pose=None)).outcome, TaskOutcome.FAULT
+        )
+
+    def test_manual_goal_distance_scaling_open_loop_and_odom(self) -> None:
+        cfg = ManualGoalConfig(
+            open_loop_distance_scale=1.25, odom_distance_scale=1.50
+        )
+        task = ManualGoalTask(config=cfg)
+
+        # Open-loop: 0.015 m * 1.25 / 0.015 m/s = 1.25 s.
+        req_ol = TaskRequest.start(
+            SystemState.MANUAL_GOAL, distance_m=0.015, use_odometry=False
+        )
+        task.enter(req_ol, _make_sensors(0.0))
+        self.assertEqual(task.step(_make_sensors(1.10)).outcome, TaskOutcome.RUNNING)
+        self.assertEqual(task.step(_make_sensors(1.25)).outcome, TaskOutcome.COMPLETED)
+
+        # Closed-loop: 0.10 m raw odom * 1.50 = 0.15 m target.
+        p0 = OdomPose(0.0, 0.0, 0.15, 0.0, 0.0, 0.0, 10.0)
+        req_cl = TaskRequest.start(
+            SystemState.MANUAL_GOAL, distance_m=0.15, use_odometry=True
+        )
+        task.enter(req_cl, _make_sensors(10.0, odom_pose=p0))
+        self.assertEqual(
+            task.step(
+                _make_sensors(10.5, odom_pose=OdomPose(0.08, 0.0, 0.15, 0.0, 0.0, 0.0, 10.5))
+            ).outcome,
+            TaskOutcome.RUNNING,
+        )
+        self.assertEqual(
+            task.step(
+                _make_sensors(11.0, odom_pose=OdomPose(0.10, 0.0, 0.15, 0.0, 0.0, 0.0, 11.0))
+            ).outcome,
+            TaskOutcome.COMPLETED,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
