@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "internal/odometry_protocol.h"
+#include "internal/luna_protocol.h"
 
 static const CommunicationSettings *config;
 static ControlLinkSnapshot link;
@@ -83,8 +84,8 @@ static cJSON *system_reply(uint32_t id, const char *command)
         cJSON_AddStringToObject(info, "heartbeat_command", "heartbeat");
         cJSON_AddBoolToObject(info, "walking_available", 1);
         cJSON_AddBoolToObject(info, "imu_correction_available", 1);
-        const char *reads[] = {"feedback/get_snapshot", "imu/get_snapshot", "kinematics/get_foot_positions", "odometry/get_snapshot"};
-        cJSON_AddItemToObject(info, "read_services", cJSON_CreateStringArray(reads, 4));
+        const char *reads[] = {"feedback/get_snapshot", "imu/get_snapshot", "kinematics/get_foot_positions", "odometry/get_snapshot", "luna/get_snapshot"};
+        cJSON_AddItemToObject(info, "read_services", cJSON_CreateStringArray(reads, 5));
         if (locomotion_config)
         {
             const CrawlSettings *c = &locomotion_config->crawl;
@@ -206,6 +207,19 @@ static void dispatch(const char *line, uint64_t now_us)
     {
         cJSON *data = NULL;
         error = odometry_protocol_handle(command, params, now_us, &data);
+        cJSON *o = basic_reply(1, id, module, error == NULL, error ? error : "COMM_OK");
+        if (data && !cJSON_AddItemToObject(o, "data", data))
+        {
+            cJSON_Delete(data);
+            cJSON_Delete(o);
+            o = NULL;
+        }
+        retain_reply(o, 1, id, module);
+    }
+    else if (same(module, "luna"))
+    {
+        cJSON *data = NULL;
+        error = luna_protocol_handle(command, params, now_us, &data);
         cJSON *o = basic_reply(1, id, module, error == NULL, error ? error : "COMM_OK");
         if (data && !cJSON_AddItemToObject(o, "data", data))
         {

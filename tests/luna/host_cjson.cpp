@@ -1,6 +1,6 @@
 /*
  * Minimal host-test implementation of the cJSON subset used by
- * lib/Luna/src/internal/luna_protocol_draft.cpp and tests/luna/test_luna_protocol.cpp.
+ * lib/Communication/src/internal/luna_protocol.cpp and tests/luna/test_luna_protocol.cpp.
  *
  * Matches ESP-IDF cJSON 1.7.17 ownership semantics (including failed AddItem*
  * leaving child ownership with the caller) and adds allocation-leak tracking,

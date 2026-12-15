@@ -16,6 +16,9 @@ static bool test_service_uninitialized_and_default_settings_fail_closed(void)
     TEST_ASSERT(def.uart_rx_gpio == -1);
     TEST_ASSERT(def.servo_pwm_gpio == -1);
     TEST_ASSERT(def.servo_pot_gpio == -1);
+    TEST_ASSERT(def.max_sensor_age_us == 250000ULL);
+    TEST_ASSERT(def.max_point_age_us == 500000ULL);
+    TEST_ASSERT(def.min_point_interval_us == 40000ULL);
     TEST_ASSERT(luna_service_initialize(&def) == 0);
 
     LunaSnapshot snap;
@@ -90,6 +93,10 @@ static bool test_service_settings_and_hw_init_validation(void)
 
     s = test_make_valid_settings();
     s.max_uart_bytes_per_update = 0U;
+    TEST_ASSERT(luna_service_initialize(&s) == 0);
+
+    s = test_make_valid_settings();
+    s.max_point_age_us = 0ULL;
     TEST_ASSERT(luna_service_initialize(&s) == 0);
 
     s = test_make_valid_settings();
@@ -288,8 +295,9 @@ static bool test_service_open_space_and_out_of_range_liveness(void)
     TEST_ASSERT(snap.point_count == 1U);
     TEST_ASSERT(snap.rx_frames_ok == 8U);
 
-    /* 5b. Once > max_sensor_age_us passes under open-space packets, the old obstacle expires (no ghost point!),
-     * while the service remains LUNA_SVC_OK / MEASUREMENT_VALID with 0 points!
+    /* 5b. Between max_sensor_age_us (250 ms) and max_point_age_us (500 ms) under open-space packets,
+     * the buffered obstacle survives 115200-baud poll gaps; once > max_point_age_us passes it expires
+     * (no ghost point!), while the service remains LUNA_SVC_OK / MEASUREMENT_VALID with 0 points!
      */
     t = 1460000ULL; /* 260 ms after the 1.20 s obstacle point, 160 ms after 1.30 s open-space packet */
     imu = test_make_imu(0.0, 0.0, t);
@@ -299,11 +307,22 @@ static bool test_service_open_space_and_out_of_range_liveness(void)
     TEST_ASSERT(snap.status == LUNA_SVC_OK);
     TEST_ASSERT(snap.quality == MEASUREMENT_VALID);
     TEST_ASSERT(snap.sampled_at_us == t);
-    TEST_ASSERT(snap.point_count == 0U);
+    TEST_ASSERT(snap.point_count == 1U);
     TEST_ASSERT(snap.rx_frames_ok == 9U);
 
+    t = 1700001ULL; /* 500.001 ms after the 1.20 s obstacle point, 240.001 ms after 1.46 s open-space packet */
+    imu = test_make_imu(0.0, 0.0, t);
+    mock_uart_push_packet(0U, 0U, 0);
+    luna_service_update(&imu, &walk, t);
+    luna_service_get_snapshot(&snap);
+    TEST_ASSERT(snap.status == LUNA_SVC_OK);
+    TEST_ASSERT(snap.quality == MEASUREMENT_VALID);
+    TEST_ASSERT(snap.sampled_at_us == t);
+    TEST_ASSERT(snap.point_count == 0U);
+    TEST_ASSERT(snap.rx_frames_ok == 10U);
+
     /* 6. Bad checksum packet does NOT refresh liveness; after max_sensor_age_us it goes NO_SIGNAL. */
-    t = 1800000ULL;
+    t = 2000000ULL;
     imu = test_make_imu(0.0, 0.0, t);
     mock_uart_push_packet(120U, 800U, 1);
     luna_service_update(&imu, &walk, t);
@@ -589,6 +608,7 @@ static bool test_service_snapshot_nondestructive_take_and_bounded_uart(void)
     mock_luna_hw_reset();
     LunaSettings s = test_make_valid_settings();
     s.max_uart_bytes_per_update = 64U;
+    s.min_point_interval_us = 0ULL; /* Disabled so all 10 rapid burst frames emit points. */
     TEST_ASSERT(luna_service_initialize(&s) == 1);
 
     /* Queue 10 valid 9-byte packets = 90 bytes (> 64-byte per-update cap). */
@@ -757,6 +777,181 @@ static bool test_service_edge_cases_nonmonotonic_early_boot_and_outside_arc_swee
     return true;
 }
 
+static bool test_service_point_decimation_and_liveness(void)
+{
+    mock_luna_hw_reset();
+    LunaSettings s = test_make_valid_settings();
+    TEST_ASSERT(s.min_point_interval_us == 40000ULL);
+    TEST_ASSERT(luna_service_initialize(&s) == 1);
+
+    LocomotionStatus walk = test_make_walking(0.15, true);
+    LunaSnapshot snap;
+
+    /* 1. Feed 9 obstacle frames at 10 ms spacing (100..180 ms):
+     *    only t=100, 140, 180 ms push points (25 Hz), while every frame refreshes liveness.
+     */
+    for (uint32_t i = 0U; i < 9U; ++i) {
+        uint64_t t = 100000ULL + (uint64_t)i * 10000ULL;
+        ImuSnapshot imu = test_make_imu(0.0, 0.0, t);
+        mock_uart_push_packet((uint16_t)(100U + i * 10U), 1000U, 0);
+        luna_service_update(&imu, &walk, t);
+        luna_service_get_snapshot(&snap);
+        TEST_ASSERT(snap.status == LUNA_SVC_OK);
+        TEST_ASSERT(snap.quality == MEASUREMENT_VALID);
+        TEST_ASSERT(snap.sampled_at_us == t);
+        TEST_ASSERT(snap.rx_frames_ok == i + 1U);
+    }
+    TEST_ASSERT(snap.point_count == 3U);
+    TEST_ASSERT(snap.points[0].sampled_at_us == 100000ULL);
+    TEST_ASSERT(snap.points[1].sampled_at_us == 140000ULL);
+    TEST_ASSERT(snap.points[2].sampled_at_us == 180000ULL);
+
+    /* Decimated frames still advance sampled_at_us and preserve VALID quality. */
+    uint64_t t = 210000ULL;
+    ImuSnapshot imu = test_make_imu(0.0, 0.0, t);
+    mock_uart_push_packet(200U, 1000U, 0);
+    luna_service_update(&imu, &walk, t);
+    luna_service_get_snapshot(&snap);
+    TEST_ASSERT(snap.status == LUNA_SVC_OK);
+    TEST_ASSERT(snap.quality == MEASUREMENT_VALID);
+    TEST_ASSERT(snap.sampled_at_us == 210000ULL);
+    TEST_ASSERT(snap.point_count == 3U);
+    TEST_ASSERT(snap.rx_frames_ok == 10U);
+
+    /* 2. Floor-rejected frame at t=220 ms (40 ms after 180 ms) must NOT consume the decimation slot. */
+    t = 220000ULL;
+    imu = test_make_imu(0.0, 0.25, t); /* Steep nose-down -> floor rejection */
+    mock_uart_push_packet(100U, 1000U, 0);
+    luna_service_update(&imu, &walk, t);
+    luna_service_get_snapshot(&snap);
+    TEST_ASSERT(snap.status == LUNA_SVC_OK);
+    TEST_ASSERT(snap.quality == MEASUREMENT_VALID);
+    TEST_ASSERT(snap.sampled_at_us == 220000ULL);
+    TEST_ASSERT(snap.point_count == 3U);
+    TEST_ASSERT(snap.rx_frames_ok == 11U);
+
+    /* Obstacle at t=230 ms (only 10 ms after floor hit) emits immediately because slot was not wasted. */
+    t = 230000ULL;
+    imu = test_make_imu(0.0, 0.0, t);
+    mock_uart_push_packet(150U, 1000U, 0);
+    luna_service_update(&imu, &walk, t);
+    luna_service_get_snapshot(&snap);
+    TEST_ASSERT(snap.point_count == 4U);
+    TEST_ASSERT(snap.points[3].sampled_at_us == 230000ULL);
+
+    /* 3. Non-monotonic backwards clock jump re-anchors decimation cleanly without freezing. */
+    t = 50000ULL;
+    imu = test_make_imu(0.0, 0.0, t);
+    mock_uart_push_packet(160U, 1000U, 0);
+    luna_service_update(&imu, &walk, t);
+    luna_service_get_snapshot(&snap);
+    TEST_ASSERT(snap.status == LUNA_SVC_OK);
+    TEST_ASSERT(snap.quality == MEASUREMENT_VALID);
+    /* Previous future-stamped points expired on backwards jump; new re-anchored point is emitted. */
+    TEST_ASSERT(snap.point_count == 1U);
+    TEST_ASSERT(snap.points[0].sampled_at_us == 50000ULL);
+
+    /* Next frame +10 ms is decimated; +40 ms is emitted. */
+    imu = test_make_imu(0.0, 0.0, 60000ULL);
+    mock_uart_push_packet(170U, 1000U, 0);
+    luna_service_update(&imu, &walk, 60000ULL);
+    luna_service_get_snapshot(&snap);
+    TEST_ASSERT(snap.point_count == 1U);
+
+    imu = test_make_imu(0.0, 0.0, 90000ULL);
+    mock_uart_push_packet(180U, 1000U, 0);
+    luna_service_update(&imu, &walk, 90000ULL);
+    luna_service_get_snapshot(&snap);
+    TEST_ASSERT(snap.point_count == 2U);
+    TEST_ASSERT(snap.points[1].sampled_at_us == 90000ULL);
+
+    /* 4. min_point_interval_us = 0 disables decimation completely. */
+    mock_luna_hw_reset();
+    s = test_make_valid_settings();
+    s.min_point_interval_us = 0ULL;
+    TEST_ASSERT(luna_service_initialize(&s) == 1);
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        uint64_t ts = 100000ULL + (uint64_t)i * 5000ULL;
+        imu = test_make_imu(0.0, 0.0, ts);
+        mock_uart_push_packet((uint16_t)(100U + i * 10U), 1000U, 0);
+        luna_service_update(&imu, &walk, ts);
+    }
+    luna_service_get_snapshot(&snap);
+    TEST_ASSERT(snap.point_count == 4U);
+
+    return true;
+}
+
+static bool test_service_point_retention_window_across_poll_gap(void)
+{
+    mock_luna_hw_reset();
+    LunaSettings s = test_make_valid_settings();
+    TEST_ASSERT(s.max_sensor_age_us == 250000ULL);
+    TEST_ASSERT(s.max_point_age_us == 500000ULL);
+    TEST_ASSERT(luna_service_initialize(&s) == 1);
+
+    LocomotionStatus walk = test_make_walking(0.15, true);
+    LunaSnapshot snap;
+
+    /* Push an obstacle at t = 1.000 s. */
+    uint64_t t_obs = 1000000ULL;
+    ImuSnapshot imu = test_make_imu(0.0, 0.0, t_obs);
+    mock_uart_push_packet(120U, 1000U, 0);
+    luna_service_update(&imu, &walk, t_obs);
+    luna_service_get_snapshot(&snap);
+    TEST_ASSERT(snap.status == LUNA_SVC_OK);
+    TEST_ASSERT(snap.quality == MEASUREMENT_VALID);
+    TEST_ASSERT(snap.point_count == 1U);
+
+    /* Keep TF-Luna & IMU fresh with open-space frames across a 380 ms poll gap (> 250 ms sensor age). */
+    imu = test_make_imu(0.0, 0.0, 1200000ULL);
+    mock_uart_push_packet(0U, 0U, 0);
+    luna_service_update(&imu, &walk, 1200000ULL);
+
+    imu = test_make_imu(0.0, 0.0, 1380000ULL);
+    mock_uart_push_packet(0U, 0U, 0);
+    luna_service_update(&imu, &walk, 1380000ULL);
+    luna_service_get_snapshot(&snap);
+    TEST_ASSERT(snap.status == LUNA_SVC_OK);
+    TEST_ASSERT(snap.quality == MEASUREMENT_VALID);
+    TEST_ASSERT(snap.point_count == 1U); /* Survived 380 ms poll gap! */
+
+    /* Exact 500 ms boundary -> still retained. */
+    imu = test_make_imu(0.0, 0.0, 1500000ULL);
+    mock_uart_push_packet(0U, 0U, 0);
+    luna_service_update(&imu, &walk, 1500000ULL);
+    luna_service_get_snapshot(&snap);
+    TEST_ASSERT(snap.status == LUNA_SVC_OK);
+    TEST_ASSERT(snap.quality == MEASUREMENT_VALID);
+    TEST_ASSERT(snap.point_count == 1U);
+
+    /* 1 us past max_point_age_us (500001 us) -> point expires while sensor stays VALID/OK. */
+    imu = test_make_imu(0.0, 0.0, 1500001ULL);
+    mock_uart_push_packet(0U, 0U, 0);
+    luna_service_update(&imu, &walk, 1500001ULL);
+    luna_service_get_snapshot(&snap);
+    TEST_ASSERT(snap.status == LUNA_SVC_OK);
+    TEST_ASSERT(snap.quality == MEASUREMENT_VALID);
+    TEST_ASSERT(snap.point_count == 0U);
+
+    /* Sensor liveness STILL fails closed at max_sensor_age_us (250 ms), NOT 500 ms. */
+    imu = test_make_imu(0.0, 0.0, 2000000ULL);
+    mock_uart_push_packet(120U, 1000U, 0);
+    luna_service_update(&imu, &walk, 2000000ULL);
+    luna_service_get_snapshot(&snap);
+    TEST_ASSERT(snap.quality == MEASUREMENT_VALID);
+    TEST_ASSERT(snap.point_count == 1U);
+
+    imu = test_make_imu(0.0, 0.0, 2250001ULL);
+    luna_service_update(&imu, &walk, 2250001ULL);
+    luna_service_get_snapshot(&snap);
+    TEST_ASSERT(snap.status == LUNA_SVC_NO_SIGNAL);
+    TEST_ASSERT(snap.quality == MEASUREMENT_UNAVAILABLE);
+    TEST_ASSERT(snap.point_count == 0U);
+
+    return true;
+}
+
 void run_luna_service_tests(void)
 {
     RUN_TEST(test_service_uninitialized_and_default_settings_fail_closed);
@@ -770,4 +965,6 @@ void run_luna_service_tests(void)
     RUN_TEST(test_service_snapshot_nondestructive_take_and_bounded_uart);
     RUN_TEST(test_service_set_servo_angle_bounds_and_pwm_clamping);
     RUN_TEST(test_service_edge_cases_nonmonotonic_early_boot_and_outside_arc_sweep);
+    RUN_TEST(test_service_point_decimation_and_liveness);
+    RUN_TEST(test_service_point_retention_window_across_poll_gap);
 }

@@ -5,7 +5,9 @@ import math
 import threading
 import time
 import unittest
+from collections import deque
 from typing import Any
+from unittest import mock
 
 import numpy as np
 
@@ -61,6 +63,15 @@ class FakeRobotClient:
         self._imu_paused = threading.Event()
         self._imu_resume = threading.Event()
         self._imu_resume.set()
+
+        self._luna_queue: deque[dict[str, Any]] = deque()
+        self._luna_default_reply: dict[str, Any] = self._make_luna_reply([])
+        self._luna_poll_cond = threading.Condition()
+        self.luna_poll_count = 0
+        self.luna_start_sweep_reply: tuple[bool, str] = (True, "COMM_OK")
+        self.luna_stop_sweep_reply: tuple[bool, str] = (True, "COMM_OK")
+        self.luna_set_angle_reply: tuple[bool, str] = (True, "COMM_OK")
+        self.luna_angle_limits: tuple[float, float] = (-math.pi / 2.0, math.pi / 2.0)
 
     @staticmethod
     def _make_imu_reply(
@@ -150,6 +161,37 @@ class FakeRobotClient:
             },
         }
 
+    @staticmethod
+    def _make_luna_reply(
+        points_xy_m: Any,
+        quality: str = "VALID",
+        status: str = "OK",
+        age_us: int | None = 5_000,
+        sampled_at_us: int = 1_000_000,
+        servo_angle_rad: float | None = 0.0,
+        sweeping: bool = False,
+        accepted: bool = True,
+        code: str = "COMM_OK",
+    ) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "type": "reply",
+            "id": 3,
+            "module": "luna",
+            "accepted": accepted,
+            "code": code,
+            "data": {
+                "timestamp_us": sampled_at_us + (age_us or 0),
+                "quality": quality,
+                "status": status,
+                "sampled_at_us": sampled_at_us,
+                "age_us": age_us,
+                "servo_angle_rad": servo_angle_rad,
+                "sweeping": sweeping,
+                "points_xy_m": points_xy_m,
+            },
+        }
+
     def set_imu(self, reply: dict[str, Any]) -> None:
         with self._lock:
             self._imu_reply = reply
@@ -157,6 +199,21 @@ class FakeRobotClient:
     def set_odom(self, reply: dict[str, Any]) -> None:
         with self._lock:
             self._odom_reply = reply
+
+    def set_luna(self, reply: dict[str, Any]) -> None:
+        with self._lock:
+            self._luna_default_reply = reply
+
+    def push_luna_reply(self, reply: dict[str, Any]) -> None:
+        with self._lock:
+            self._luna_queue.append(reply)
+
+    def wait_for_luna_polls(self, min_delta: int = 1, timeout_s: float = 1.0) -> bool:
+        with self._luna_poll_cond:
+            target = self.luna_poll_count + min_delta
+            return self._luna_poll_cond.wait_for(
+                lambda: self.luna_poll_count >= target, timeout=timeout_s
+            )
 
     def set_prepare_outcome(
         self, request_id: int, result: str, code: str = "COMM_OK"
@@ -334,6 +391,29 @@ class FakeRobotClient:
                     age_us=None,
                 )
                 return {"id": req_id, "accepted": True, "code": "COMM_OK"}
+            if module == "luna" and command == "get_snapshot":
+                reply = (
+                    self._luna_queue.popleft()
+                    if self._luna_queue
+                    else self._luna_default_reply
+                )
+                with self._luna_poll_cond:
+                    self.luna_poll_count += 1
+                    self._luna_poll_cond.notify_all()
+                return reply
+            if module == "luna" and command == "start_sweep":
+                accepted, code = self.luna_start_sweep_reply
+                return {"id": req_id, "accepted": accepted, "code": code}
+            if module == "luna" and command == "stop_sweep":
+                accepted, code = self.luna_stop_sweep_reply
+                return {"id": req_id, "accepted": accepted, "code": code}
+            if module == "luna" and command == "set_angle":
+                angle = params_copy.get("angle_rad")
+                lo, hi = self.luna_angle_limits
+                if not isinstance(angle, (int, float)) or isinstance(angle, bool) or not (lo <= angle <= hi):
+                    return {"id": req_id, "accepted": False, "code": "COMM_BAD_PARAMS"}
+                accepted, code = self.luna_set_angle_reply
+                return {"id": req_id, "accepted": accepted, "code": code}
             return {"id": req_id, "accepted": False, "code": "COMM_UNKNOWN_MODULE"}
 
 
@@ -871,6 +951,387 @@ class TestEsp32Interface(unittest.TestCase):
             self.assertTrue(fake.wait_for_imu_polls(2))
             self.assertIsNone(esp.get_lidar_cloud())
             self.assertEqual(fake.requests_for("luna", "get_snapshot"), [])
+
+    def test_luna_poll_divider_config_validation_and_pacing(self) -> None:
+        self.assertEqual(Esp32InterfaceConfig().luna_poll_divider, 2)
+
+        for bad_type in (True, False, 1.5, "2", None):
+            with self.subTest(bad_type=bad_type):
+                with self.assertRaises(TypeError):
+                    Esp32InterfaceConfig(luna_poll_divider=bad_type)  # type: ignore[arg-type]
+
+        for bad_val in (0, -1, -10):
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaises(ValueError):
+                    Esp32InterfaceConfig(luna_poll_divider=bad_val)
+
+        fake = FakeRobotClient()
+        clock = FakeClock(1200.0)
+        cfg = Esp32InterfaceConfig(
+            poll_hz=200.0,
+            enable_imu=True,
+            enable_odometry=False,
+            enable_luna=True,
+            luna_poll_divider=3,
+        )
+        with Esp32Interface(fake, config=cfg, clock=clock) as esp:
+            self.assertTrue(fake.wait_for_imu_polls(12))
+            self.assertIsNotNone(esp.get_lidar_cloud())
+        # Snapshot counts after stop() so worker is no longer mutating them.
+        expected_luna = (fake.imu_poll_count + 2) // 3
+        self.assertLess(fake.luna_poll_count, fake.imu_poll_count)
+        self.assertLessEqual(abs(fake.luna_poll_count - expected_luna), 1)
+
+    def test_luna_lossless_multi_batch_inbox_per_batch_timestamps_and_cap(
+        self,
+    ) -> None:
+        fake = FakeRobotClient()
+        clock = FakeClock(100.10)
+        cfg = Esp32InterfaceConfig(
+            poll_hz=15.0,
+            max_cache_age_s=0.80,
+            enable_imu=False,
+            enable_odometry=False,
+            enable_luna=True,
+        )
+        esp = Esp32Interface(fake, config=cfg, clock=clock)
+
+        # Batch 1 at t_rx=100.10, age_us=10_000 -> t_sample = 100.09.
+        fake.push_luna_reply(
+            fake._make_luna_reply([[0.50, 0.10], [0.60, -0.20]], age_us=10_000)
+        )
+        esp._poll_luna()
+
+        # Batch 2 at t_rx=100.25, age_us=5_000 -> t_sample = 100.245.
+        clock.now = 100.25
+        fake.push_luna_reply(fake._make_luna_reply([[0.70, 0.30]], age_us=5_000))
+        esp._poll_luna()
+
+        # Non-destructive get_lidar_cloud() peeks only latest batch without emptying inbox.
+        peek = esp.get_lidar_cloud()
+        assert peek is not None
+        self.assertEqual(len(peek), 1)
+        np.testing.assert_allclose(peek.xy, [[0.70, 0.30]])
+        self.assertAlmostEqual(peek.timestamp, 100.245)
+
+        # take_lidar_cloud() drains all 3 points preserving exact per-batch t_sample in column 3.
+        drained = esp.take_lidar_cloud()
+        assert drained is not None
+        self.assertEqual(len(drained), 3)
+        np.testing.assert_allclose(
+            drained.xy, [[0.50, 0.10], [0.60, -0.20], [0.70, 0.30]]
+        )
+        np.testing.assert_array_equal(
+            drained.tags, [PointTag.OBSTACLE, PointTag.OBSTACLE, PointTag.OBSTACLE]
+        )
+        np.testing.assert_allclose(drained.timestamps, [100.09, 100.09, 100.245])
+        self.assertAlmostEqual(drained.timestamp, 100.245)
+
+        # Second take_lidar_cloud() sees fresh sensor with 0 queued points -> empty PointCloud.
+        empty_after = esp.take_lidar_cloud()
+        assert empty_after is not None
+        self.assertEqual(len(empty_after), 0)
+        self.assertAlmostEqual(empty_after.timestamp, 100.245)
+
+        # Inbox bounded at 256 points keeping newest in oldest-to-newest order.
+        clock.now = 100.30
+        batch_a = [[float(i), 0.0] for i in range(150)]
+        batch_b = [[float(i), 0.0] for i in range(150, 300)]
+        fake.push_luna_reply(fake._make_luna_reply(batch_a, age_us=0))
+        esp._poll_luna()
+        clock.now = 100.35
+        fake.push_luna_reply(fake._make_luna_reply(batch_b, age_us=0))
+        esp._poll_luna()
+
+        capped = esp.take_lidar_cloud()
+        assert capped is not None
+        self.assertEqual(len(capped), 256)
+        self.assertAlmostEqual(capped.xy[0, 0], 44.0)
+        self.assertAlmostEqual(capped.xy[-1, 0], 299.0)
+        np.testing.assert_allclose(capped.timestamps[:106], 100.30)
+        np.testing.assert_allclose(capped.timestamps[106:], 100.35)
+
+    def test_luna_open_space_preserves_queued_points_and_empty_drain(self) -> None:
+        fake = FakeRobotClient()
+        clock = FakeClock(50.0)
+        cfg = Esp32InterfaceConfig(
+            max_cache_age_s=0.80,
+            enable_imu=False,
+            enable_odometry=False,
+            enable_luna=True,
+        )
+        esp = Esp32Interface(fake, config=cfg, clock=clock)
+
+        fake.push_luna_reply(fake._make_luna_reply([[0.40, 0.05]], age_us=0))
+        esp._poll_luna()
+
+        # Subsequent open-space reply (VALID, points_xy_m=[]) must NOT erase queued hits.
+        clock.now = 50.10
+        fake.push_luna_reply(fake._make_luna_reply([], age_us=0))
+        esp._poll_luna()
+
+        peek = esp.get_lidar_cloud()
+        assert peek is not None
+        self.assertEqual(len(peek), 0)
+        self.assertAlmostEqual(peek.timestamp, 50.10)
+
+        drained = esp.take_lidar_cloud()
+        assert drained is not None
+        self.assertEqual(len(drained), 1)
+        np.testing.assert_allclose(drained.xy, [[0.40, 0.05]])
+        np.testing.assert_allclose(drained.timestamps, [50.0])
+        self.assertAlmostEqual(drained.timestamp, 50.10)
+
+        # Next take with no new hits returns empty PointCloud stamped at 50.10.
+        drained2 = esp.take_lidar_cloud()
+        assert drained2 is not None
+        self.assertEqual(len(drained2), 0)
+        self.assertAlmostEqual(drained2.timestamp, 50.10)
+
+    def test_luna_invalid_stale_and_malformed_replies_clear_inbox(self) -> None:
+        fake = FakeRobotClient()
+        clock = FakeClock(75.0)
+        cfg = Esp32InterfaceConfig(
+            max_esp_age_us=250_000,
+            max_cache_age_s=0.50,
+            enable_imu=False,
+            enable_odometry=False,
+            enable_luna=True,
+        )
+        esp = Esp32Interface(fake, config=cfg, clock=clock)
+
+        bad_replies: list[tuple[str, dict[str, Any]]] = [
+            ("unaccepted", fake._make_luna_reply([], accepted=False, code="COMM_UNKNOWN_MODULE")),
+            ("missing_data", {"accepted": True, "code": "COMM_OK", "data": None}),
+            (
+                "unavailable",
+                fake._make_luna_reply([], quality="UNAVAILABLE", status="NO_SIGNAL", age_us=None),
+            ),
+            (
+                "hw_error",
+                fake._make_luna_reply([], quality="READ_ERROR", status="HW_ERROR", age_us=1_000),
+            ),
+            ("stale_esp_age", fake._make_luna_reply([[0.5, 0.0]], age_us=250_001)),
+            ("negative_age", fake._make_luna_reply([[0.5, 0.0]], age_us=-1)),
+            ("points_not_list", fake._make_luna_reply("bad")),
+            ("point_len_1", fake._make_luna_reply([[0.5]])),
+            ("point_len_3", fake._make_luna_reply([[0.5, 0.1, 0.2]])),
+            ("point_nan", fake._make_luna_reply([[math.nan, 0.0]])),
+            ("point_inf", fake._make_luna_reply([[0.0, math.inf]])),
+            ("point_bool_x", fake._make_luna_reply([[True, 0.0]])),
+            ("point_bool_y", fake._make_luna_reply([[0.0, False]])),
+            ("point_str", fake._make_luna_reply([["bad", 0.0]])),
+            ("point_numeric_str", fake._make_luna_reply([["0.5", "0.1"]])),
+        ]
+
+        for label, bad_reply in bad_replies:
+            with self.subTest(case=label):
+                fake.push_luna_reply(fake._make_luna_reply([[0.50, 0.0]], age_us=0))
+                esp._poll_luna()
+                self.assertIsNotNone(esp.get_lidar_cloud())
+
+                fake.push_luna_reply(bad_reply)
+                esp._poll_luna()
+                self.assertIsNone(esp.get_lidar_cloud())
+                self.assertIsNone(esp.take_lidar_cloud())
+
+        # Cache staleness (> max_cache_age_s) clears inbox and returns None.
+        fake.push_luna_reply(fake._make_luna_reply([[0.60, 0.0]], age_us=0))
+        esp._poll_luna()
+        clock.now += 0.60
+        self.assertIsNone(esp.get_lidar_cloud())
+        self.assertIsNone(esp.take_lidar_cloud())
+        self.assertEqual(len(esp._lidar_inbox), 0)
+
+    def test_luna_sync_control_commands_and_validation(self) -> None:
+        fake = FakeRobotClient()
+        clock = FakeClock(1300.0)
+        cfg = Esp32InterfaceConfig(
+            poll_hz=200.0, enable_imu=True, enable_odometry=False, enable_luna=False
+        )
+        esp = Esp32Interface(fake, config=cfg, clock=clock)
+
+        # Before start(): NOT_CONNECTED, except local INVALID_ARGUMENT for bad angle.
+        self.assertEqual(esp.request_luna_start_sweep(), (False, "NOT_CONNECTED"))
+        self.assertEqual(esp.request_luna_stop_sweep(), (False, "NOT_CONNECTED"))
+        self.assertEqual(esp.request_luna_set_angle(0.2), (False, "NOT_CONNECTED"))
+        self.assertEqual(
+            esp.request_luna_set_angle(math.nan), (False, "INVALID_ARGUMENT")
+        )
+        self.assertEqual(fake.requests, [])
+
+        with esp:
+            fake.luna_start_sweep_reply = (True, "COMM_OK")
+            self.assertEqual(esp.request_luna_start_sweep(), (True, "COMM_OK"))
+            fake.luna_start_sweep_reply = (False, "LUNA_HW_ERROR")
+            self.assertEqual(esp.request_luna_start_sweep(), (False, "LUNA_HW_ERROR"))
+
+            fake.luna_stop_sweep_reply = (True, "COMM_OK")
+            self.assertEqual(esp.request_luna_stop_sweep(), (True, "COMM_OK"))
+            fake.luna_stop_sweep_reply = (False, "LUNA_NOT_INITIALIZED")
+            self.assertEqual(
+                esp.request_luna_stop_sweep(), (False, "LUNA_NOT_INITIALIZED")
+            )
+
+            fake.luna_set_angle_reply = (True, "COMM_OK")
+            self.assertEqual(esp.request_luna_set_angle(0.45), (True, "COMM_OK"))
+            self.assertEqual(
+                fake.requests_for("luna", "set_angle")[-1][2], {"angle_rad": 0.45}
+            )
+
+            # Out-of-bounds angle rejected by ESP32.
+            self.assertEqual(esp.request_luna_set_angle(2.5), (False, "COMM_BAD_PARAMS"))
+
+            # Locally invalid arguments never hit client.
+            before_set = len(fake.requests_for("luna", "set_angle"))
+            bad_angles: tuple[Any, ...] = (
+                math.nan,
+                math.inf,
+                -math.inf,
+                True,
+                False,
+                np.bool_(True),
+                None,
+                "0.1",
+            )
+            for bad in bad_angles:
+                with self.subTest(bad_angle=bad):
+                    self.assertEqual(
+                        esp.request_luna_set_angle(bad), (False, "INVALID_ARGUMENT")
+                    )
+            self.assertEqual(len(fake.requests_for("luna", "set_angle")), before_set)
+
+    def test_luna_end_to_end_obstacle_memory_odometry_shifting(self) -> None:
+        fake = FakeRobotClient()
+        clock = FakeClock(200.0)
+        cfg = Esp32InterfaceConfig(
+            poll_hz=200.0,
+            max_cache_age_s=1.0,
+            enable_imu=False,
+            enable_odometry=True,
+            enable_luna=True,
+            luna_poll_divider=1,
+        )
+        memory = ObstacleMemory(ObstacleMemoryConfig(odometry_shifting=True))
+
+        fake.push_luna_reply(fake._make_luna_reply([[0.50, 0.10]], age_us=5_000))
+        fake.set_luna(fake._make_luna_reply([], age_us=5_000))
+
+        with Esp32Interface(fake, config=cfg, clock=clock) as esp:
+            self.assertTrue(_wait_until(lambda: esp.get_odom() is not None))
+            self.assertTrue(fake.wait_for_luna_polls(1))
+            p0 = esp.get_odom()
+            lidar0 = esp.take_lidar_cloud()
+            assert p0 is not None and lidar0 is not None
+            self.assertEqual(len(lidar0), 1)
+
+            snap0 = memory.update(
+                t_now=clock.now, odom_pose=p0, lidar_points=lidar0
+            )
+            self.assertEqual(len(snap0), 1)
+            self.assertEqual(snap0.tags[0], PointTag.OBSTACLE)
+
+            # Advance robot +0.10 m along +X; stored obstacle shifts to [0.40, 0.10].
+            clock.now += 0.1
+            fake.set_odom(
+                fake._make_odom_reply(
+                    x=0.10, y=0.0, yaw=0.0, sampled_at_us=1_100_000, reset_epoch=1
+                )
+            )
+            self.assertTrue(
+                _wait_until(
+                    lambda: (o := esp.get_odom()) is not None
+                    and math.isclose(o.x, 0.10)
+                )
+            )
+            p1 = esp.get_odom()
+            lidar1 = esp.take_lidar_cloud()
+            assert p1 is not None and lidar1 is not None
+            self.assertEqual(len(lidar1), 0)
+
+            shifted = memory.update(
+                t_now=clock.now, odom_pose=p1, lidar_points=lidar1
+            )
+            self.assertEqual(len(shifted), 1)
+            self.assertEqual(shifted.tags[0], PointTag.OBSTACLE)
+            np.testing.assert_allclose(shifted.xy[0], [0.40, 0.10], atol=1e-6)
+
+        # After stop(), cached lidar state and inbox are cleared.
+        self.assertIsNone(esp.get_lidar_cloud())
+        self.assertIsNone(esp.take_lidar_cloud())
+
+    def test_luna_stale_inbox_rows_evicted_across_open_space_and_partial_aging(
+        self,
+    ) -> None:
+        fake = FakeRobotClient()
+        clock = FakeClock(10.0)
+        cfg = Esp32InterfaceConfig(
+            max_esp_age_us=250_000,
+            max_cache_age_s=0.50,
+            enable_imu=False,
+            enable_odometry=False,
+            enable_luna=True,
+        )
+        esp = Esp32Interface(fake, config=cfg, clock=clock)
+        memory = ObstacleMemory(
+            ObstacleMemoryConfig(t_decay_s=4.5, odometry_shifting=True)
+        )
+
+        # Batch arrives at t=10.0 (t_sample=9.995) and is not drained for 10 s.
+        fake.push_luna_reply(fake._make_luna_reply([[0.50, 0.0]], age_us=5_000))
+        esp._poll_luna()
+
+        # Open-space reply arrives 10 s later: sensor is fresh, but old hit must be evicted.
+        clock.now = 20.0
+        fake.push_luna_reply(fake._make_luna_reply([], age_us=4_000))
+        esp._poll_luna()
+
+        drained = esp.take_lidar_cloud()
+        assert drained is not None
+        self.assertEqual(len(drained), 0)
+        self.assertAlmostEqual(drained.timestamp, 19.996)
+
+        snap = memory.update(t_now=20.0, lidar_points=drained)
+        self.assertEqual(len(snap), 0)
+
+        # Partial aging: older batch (> max_cache_age_s) evicted while newer batch survives.
+        clock.now = 30.0
+        fake.push_luna_reply(fake._make_luna_reply([[0.40, 0.0]], age_us=0))
+        esp._poll_luna()
+
+        clock.now = 30.4
+        fake.push_luna_reply(fake._make_luna_reply([[0.60, 0.1]], age_us=0))
+        esp._poll_luna()
+
+        clock.now = 30.6
+        partial = esp.take_lidar_cloud()
+        assert partial is not None
+        self.assertEqual(len(partial), 1)
+        np.testing.assert_allclose(partial.xy, [[0.60, 0.1]])
+        np.testing.assert_allclose(partial.timestamps, [30.4])
+        self.assertAlmostEqual(partial.timestamp, 30.4)
+
+    def test_interrupted_luna_command_is_cancelled_and_never_dispatched(self) -> None:
+        fake = FakeRobotClient()
+        self.addCleanup(fake.release_imu_pause)
+        clock = FakeClock(1400.0)
+        cfg = Esp32InterfaceConfig(
+            poll_hz=100.0, enable_imu=True, enable_odometry=False, enable_luna=False
+        )
+
+        with Esp32Interface(fake, config=cfg, clock=clock) as esp:
+            self.assertTrue(fake.pause_next_imu())
+            try:
+                with mock.patch.object(
+                    threading.Event, "wait", side_effect=KeyboardInterrupt
+                ):
+                    with self.assertRaises(KeyboardInterrupt):
+                        esp.request_luna_start_sweep(timeout_s=2.0)
+            finally:
+                fake.release_imu_pause()
+
+            self.assertTrue(fake.wait_for_imu_polls(2))
+            self.assertEqual(fake.requests_for("luna", "start_sweep"), [])
 
 
 if __name__ == "__main__":

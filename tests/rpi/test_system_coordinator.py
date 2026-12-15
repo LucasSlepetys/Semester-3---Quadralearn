@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
+
+import numpy as np
 
 from rpi import main as rpi_main
 from rpi.contracts import (
@@ -8,6 +11,7 @@ from rpi.contracts import (
     MotionCommand,
     NavState,
     PointCloud,
+    PointTag,
     SystemEvent,
     SystemState,
     TaskRequest,
@@ -20,6 +24,7 @@ from rpi.coordinator.tasks import (
     TaskOutcome,
     TaskStepResult,
 )
+from rpi.esp32_comm.esp32_interface import Esp32InterfaceConfig
 
 
 def _sensors(t_now: float) -> SensorSnapshot:
@@ -278,6 +283,361 @@ class TestSystemCoordinator(unittest.TestCase):
 
         esp_default = rpi_main.parse_args(["--esp32-port"])
         self.assertEqual(esp_default.esp32_port, "/dev/serial0")
+        self.assertFalse(esp_default.enable_luna)
+
+    def test_rpi_main_parse_args_enable_luna(self) -> None:
+        defaults = rpi_main.parse_args([])
+        self.assertFalse(defaults.enable_luna)
+
+        enabled = rpi_main.parse_args(["--esp32-port", "/dev/serial0", "--enable-luna"])
+        self.assertTrue(enabled.enable_luna)
+        self.assertEqual(enabled.esp32_port, "/dev/serial0")
+
+        disabled_explicit = rpi_main.parse_args(
+            ["--esp32-port", "/dev/serial0", "--no-enable-luna"]
+        )
+        self.assertFalse(disabled_explicit.enable_luna)
+
+        no_luna_without_port = rpi_main.parse_args(["--no-enable-luna"])
+        self.assertFalse(no_luna_without_port.enable_luna)
+        self.assertIsNone(no_luna_without_port.esp32_port)
+
+        with self.assertRaises(SystemExit):
+            rpi_main.parse_args(["--enable-luna"])
+
+    def test_sync_luna_sweep_state_transitions_and_warning_logging(self) -> None:
+        class _SpyEsp32:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+                self.start_reply: tuple[bool, str] = (True, "COMM_OK")
+                self.stop_reply: tuple[bool, str] = (True, "COMM_OK")
+
+            def request_luna_start_sweep(self) -> tuple[bool, str]:
+                self.calls.append("start")
+                return self.start_reply
+
+            def request_luna_stop_sweep(self) -> tuple[bool, str]:
+                self.calls.append("stop")
+                return self.stop_reply
+
+        spy = _SpyEsp32()
+
+        # Disabled or None ESP32 -> no-op.
+        rpi_main._sync_luna_sweep_state(
+            None, True, SystemState.IDLE, SystemState.AUTONOMOUS_SEARCH
+        )
+        rpi_main._sync_luna_sweep_state(
+            spy, False, SystemState.IDLE, SystemState.AUTONOMOUS_SEARCH  # type: ignore[arg-type]
+        )
+        self.assertEqual(spy.calls, [])
+
+        # Non-autonomous transitions -> no-op.
+        rpi_main._sync_luna_sweep_state(
+            spy, True, SystemState.IDLE, SystemState.MANUAL_TELEOP  # type: ignore[arg-type]
+        )
+        rpi_main._sync_luna_sweep_state(
+            spy, True, SystemState.MANUAL_TELEOP, SystemState.IDLE  # type: ignore[arg-type]
+        )
+        rpi_main._sync_luna_sweep_state(
+            spy, True, SystemState.IDLE, SystemState.MANUAL_GOAL  # type: ignore[arg-type]
+        )
+        self.assertEqual(spy.calls, [])
+
+        # Enter AUTONOMOUS_SEARCH -> start; stay -> no-op; leave -> stop.
+        rpi_main._sync_luna_sweep_state(
+            spy, True, SystemState.IDLE, SystemState.AUTONOMOUS_SEARCH  # type: ignore[arg-type]
+        )
+        rpi_main._sync_luna_sweep_state(
+            spy, True, SystemState.AUTONOMOUS_SEARCH, SystemState.AUTONOMOUS_SEARCH  # type: ignore[arg-type]
+        )
+        rpi_main._sync_luna_sweep_state(
+            spy, True, SystemState.AUTONOMOUS_SEARCH, SystemState.IDLE  # type: ignore[arg-type]
+        )
+        rpi_main._sync_luna_sweep_state(
+            spy, True, SystemState.AUTONOMOUS_SEARCH, SystemState.FAULT_STOP  # type: ignore[arg-type]
+        )
+        self.assertEqual(spy.calls, ["start", "stop", "stop"])
+
+        # Rejected start/stop emits WARNING log.
+        spy.start_reply = (False, "LUNA_HW_ERROR")
+        with self.assertLogs(rpi_main._LOGGER, level="WARNING") as start_cm:
+            rpi_main._sync_luna_sweep_state(
+                spy, True, SystemState.IDLE, SystemState.AUTONOMOUS_SEARCH  # type: ignore[arg-type]
+            )
+        self.assertTrue(any("LUNA_HW_ERROR" in msg for msg in start_cm.output))
+
+        spy.stop_reply = (False, "LUNA_NOT_INITIALIZED")
+        with self.assertLogs(rpi_main._LOGGER, level="WARNING") as stop_cm:
+            rpi_main._sync_luna_sweep_state(
+                spy, True, SystemState.AUTONOMOUS_SEARCH, SystemState.IDLE  # type: ignore[arg-type]
+            )
+        self.assertTrue(any("LUNA_NOT_INITIALIZED" in msg for msg in stop_cm.output))
+
+    def test_rpi_main_run_initial_mode_autonomous_starts_and_stops_luna_sweep(
+        self,
+    ) -> None:
+        events: list[str] = []
+        captured_config: list[Esp32InterfaceConfig | None] = []
+
+        class _FakeCam:
+            def __init__(self, target_hz: float, imu_provider: object = None) -> None:
+                del target_hz, imu_provider
+
+            def start(self) -> None:
+                events.append("cam_start")
+
+            def get_latest(self) -> tuple[GoalObservation, PointCloud]:
+                now = rpi_main.time.monotonic()
+                return (GoalObservation.not_detected(now), PointCloud.empty(now))
+
+            def stop(self) -> None:
+                events.append("cam_stop")
+
+        class _FakeEsp32:
+            def __init__(self) -> None:
+                self.is_healthy = False
+
+            def start(self) -> None:
+                self.is_healthy = True
+                events.append("esp_start")
+
+            def stop(self) -> None:
+                self.is_healthy = False
+                events.append("esp_stop")
+
+            def get_tilt_rad(self) -> tuple[float, float]:
+                return (0.0, 0.0)
+
+            def get_odom(self) -> None:
+                return None
+
+            def take_lidar_cloud(self) -> PointCloud:
+                events.append("take_lidar_cloud")
+                return PointCloud.empty(1.0)
+
+            def get_lidar_cloud(self) -> PointCloud:
+                events.append("get_lidar_cloud")
+                return PointCloud.empty(1.0)
+
+            def request_luna_start_sweep(self) -> tuple[bool, str]:
+                events.append("start_sweep")
+                return (True, "COMM_OK")
+
+            def request_luna_stop_sweep(self) -> tuple[bool, str]:
+                events.append("stop_sweep")
+                return (True, "COMM_OK")
+
+        fake_esp = _FakeEsp32()
+
+        def _fake_from_port(
+            port: str, baud: int = 115200, config: Esp32InterfaceConfig | None = None
+        ) -> _FakeEsp32:
+            del port, baud
+            captured_config.append(config)
+            return fake_esp
+
+        with (
+            mock.patch.object(rpi_main, "CameraInterface", _FakeCam),
+            mock.patch.object(
+                rpi_main.Esp32Interface, "from_port", side_effect=_fake_from_port
+            ),
+            mock.patch.object(
+                rpi_main.time, "sleep", side_effect=KeyboardInterrupt
+            ),
+        ):
+            rpi_main.run(
+                hz=10.0,
+                initial_mode="autonomous",
+                esp32_port="/dev/serial0",
+                enable_luna=True,
+            )
+
+        self.assertEqual(len(captured_config), 1)
+        assert captured_config[0] is not None
+        self.assertTrue(captured_config[0].enable_luna)
+        self.assertNotIn("get_lidar_cloud", events)
+        self.assertEqual(
+            events,
+            [
+                "esp_start",
+                "cam_start",
+                "take_lidar_cloud",
+                "start_sweep",
+                "cam_stop",
+                "stop_sweep",
+                "esp_stop",
+            ],
+        )
+
+        # Shutdown stop_sweep failure logs a warning and still calls esp_stop.
+        events.clear()
+        fake_esp.request_luna_stop_sweep = lambda: (False, "LUNA_HW_ERROR")  # type: ignore[method-assign]
+        with (
+            mock.patch.object(rpi_main, "CameraInterface", _FakeCam),
+            mock.patch.object(
+                rpi_main.Esp32Interface, "from_port", side_effect=_fake_from_port
+            ),
+            mock.patch.object(
+                rpi_main.time, "sleep", side_effect=KeyboardInterrupt
+            ),
+            self.assertLogs(rpi_main._LOGGER, level="WARNING") as shutdown_cm,
+        ):
+            rpi_main.run(
+                hz=10.0,
+                initial_mode="idle",
+                esp32_port="/dev/serial0",
+                enable_luna=True,
+            )
+        self.assertTrue(any("LUNA_HW_ERROR" in msg for msg in shutdown_cm.output))
+        self.assertNotIn("start_sweep", events)
+        self.assertIn("esp_stop", events)
+
+        # Direct programmatic run(enable_luna=True, esp32_port=None) fails fast.
+        with mock.patch.object(rpi_main, "CameraInterface", _FakeCam):
+            with self.assertRaises(ValueError):
+                rpi_main.run(initial_mode="idle", esp32_port=None, enable_luna=True)
+
+        # Shutdown still stops Luna sweep & closes ESP32 even if cam.stop() raises.
+        events.clear()
+
+        class _FailingStopCam(_FakeCam):
+            def stop(self) -> None:
+                events.append("cam_stop_fail")
+                raise RuntimeError("camera teardown failed")
+
+        fake_esp_2 = _FakeEsp32()
+        with (
+            mock.patch.object(rpi_main, "CameraInterface", _FailingStopCam),
+            mock.patch.object(
+                rpi_main.Esp32Interface, "from_port", return_value=fake_esp_2
+            ),
+            mock.patch.object(
+                rpi_main.time, "sleep", side_effect=KeyboardInterrupt
+            ),
+            self.assertLogs(rpi_main._LOGGER, level="WARNING") as cam_cm,
+        ):
+            rpi_main.run(
+                hz=10.0,
+                initial_mode="autonomous",
+                esp32_port="/dev/serial0",
+                enable_luna=True,
+            )
+        self.assertTrue(any("stopping camera" in msg for msg in cam_cm.output))
+        self.assertEqual(
+            events,
+            [
+                "esp_start",
+                "cam_start",
+                "take_lidar_cloud",
+                "start_sweep",
+                "cam_stop_fail",
+                "stop_sweep",
+                "esp_stop",
+            ],
+        )
+
+        # Even if a second KeyboardInterrupt hits request_luna_stop_sweep(), esp32.stop() runs.
+        events.clear()
+        fake_esp_3 = _FakeEsp32()
+
+        def _interrupt_stop_sweep() -> tuple[bool, str]:
+            events.append("stop_sweep_interrupt")
+            raise KeyboardInterrupt
+
+        fake_esp_3.request_luna_stop_sweep = _interrupt_stop_sweep  # type: ignore[method-assign]
+        with (
+            mock.patch.object(rpi_main, "CameraInterface", _FakeCam),
+            mock.patch.object(
+                rpi_main.Esp32Interface, "from_port", return_value=fake_esp_3
+            ),
+            mock.patch.object(
+                rpi_main.time, "sleep", side_effect=KeyboardInterrupt
+            ),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                rpi_main.run(
+                    hz=10.0,
+                    initial_mode="autonomous",
+                    esp32_port="/dev/serial0",
+                    enable_luna=True,
+                )
+        self.assertEqual(
+            events,
+            [
+                "esp_start",
+                "cam_start",
+                "take_lidar_cloud",
+                "start_sweep",
+                "cam_stop",
+                "stop_sweep_interrupt",
+                "esp_stop",
+            ],
+        )
+
+    def test_dispatch_fallback_merges_lidar_and_camera_clouds(self) -> None:
+        telemetry = _SpyTelemetrySender()
+        coord = SystemCoordinator(
+            tasks={},
+            telemetry_sender=telemetry,  # type: ignore[arg-type]
+        )
+
+        cam_cloud = PointCloud.from_xy([[0.40, 0.10]], PointTag.BOUNDARY, 10.0)
+        lidar_cloud = PointCloud.from_xy(
+            [[0.55, -0.15], [0.65, 0.20]], PointTag.OBSTACLE, 10.05
+        )
+
+        # 1. lidar_cloud=None -> camera_cloud unchanged.
+        coord.step(
+            SensorSnapshot(
+                t_now=10.0,
+                camera_cloud=cam_cloud,
+                goal_obs=GoalObservation.not_detected(10.0),
+                lidar_cloud=None,
+            )
+        )
+        self.assertIs(telemetry.packets[-1].point_cloud, cam_cloud)
+
+        # 2. Empty lidar_cloud -> camera_cloud unchanged.
+        coord.step(
+            SensorSnapshot(
+                t_now=10.02,
+                camera_cloud=cam_cloud,
+                goal_obs=GoalObservation.not_detected(10.02),
+                lidar_cloud=PointCloud.empty(10.02),
+            )
+        )
+        self.assertIs(telemetry.packets[-1].point_cloud, cam_cloud)
+
+        # 3. Non-empty lidar + empty camera -> lidar_cloud directly.
+        coord.step(
+            SensorSnapshot(
+                t_now=10.05,
+                camera_cloud=PointCloud.empty(10.05),
+                goal_obs=GoalObservation.not_detected(10.05),
+                lidar_cloud=lidar_cloud,
+            )
+        )
+        self.assertIs(telemetry.packets[-1].point_cloud, lidar_cloud)
+
+        # 4. Both non-empty -> concatenated (obstacles then boundaries), preserving per-point timestamps.
+        coord.step(
+            SensorSnapshot(
+                t_now=10.10,
+                camera_cloud=cam_cloud,
+                goal_obs=GoalObservation.not_detected(10.10),
+                lidar_cloud=lidar_cloud,
+            )
+        )
+        merged = telemetry.packets[-1].point_cloud
+        self.assertEqual(len(merged), 3)
+        np.testing.assert_allclose(
+            merged.xy, [[0.55, -0.15], [0.65, 0.20], [0.40, 0.10]]
+        )
+        np.testing.assert_array_equal(
+            merged.tags, [PointTag.OBSTACLE, PointTag.OBSTACLE, PointTag.BOUNDARY]
+        )
+        np.testing.assert_allclose(merged.timestamps, [10.05, 10.05, 10.0])
+        self.assertAlmostEqual(merged.timestamp, 10.05)
 
     def test_camera_interface_import_runtime_skip_when_picamera2_missing(self) -> None:
         try:

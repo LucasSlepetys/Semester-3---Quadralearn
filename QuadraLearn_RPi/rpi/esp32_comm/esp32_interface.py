@@ -4,8 +4,11 @@ import math
 import queue
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
+
+import numpy as np
 
 try:
     from ..contracts import ImuReading, MotionCommand, OdomPose, PointCloud, PointTag
@@ -25,6 +28,7 @@ __all__ = [
 ]
 
 _MOTION_EPS = 1e-4
+_MAX_LIDAR_INBOX_POINTS = 256
 
 
 class RobotClientProtocol(Protocol):
@@ -40,7 +44,9 @@ class RobotClientProtocol(Protocol):
 
 
 def _to_finite_float(value: Any) -> float | None:
-    if value is None or isinstance(value, bool):
+    if value is None or isinstance(value, (bool, np.bool_)):
+        return None
+    if not isinstance(value, (int, float, np.integer, np.floating)):
         return None
     try:
         num = float(value)
@@ -66,6 +72,7 @@ class Esp32InterfaceConfig:
     enable_imu: bool = True
     enable_odometry: bool = True
     enable_luna: bool = False
+    luna_poll_divider: int = 2
 
     def __post_init__(self) -> None:
         poll_hz = _to_finite_float(self.poll_hz)
@@ -84,6 +91,16 @@ class Esp32InterfaceConfig:
             )
         if self.max_esp_age_us <= 0:
             raise ValueError(f"max_esp_age_us must be > 0, got {self.max_esp_age_us!r}")
+        if isinstance(self.luna_poll_divider, bool) or not isinstance(
+            self.luna_poll_divider, int
+        ):
+            raise TypeError(
+                f"luna_poll_divider must be an int, got {self.luna_poll_divider!r}"
+            )
+        if self.luna_poll_divider < 1:
+            raise ValueError(
+                f"luna_poll_divider must be >= 1, got {self.luna_poll_divider!r}"
+            )
         for flag_name in ("enable_imu", "enable_odometry", "enable_luna"):
             if not isinstance(getattr(self, flag_name), bool):
                 raise TypeError(
@@ -141,6 +158,10 @@ class Esp32Interface:
         self._last_odom_esp_us: int | None = None
 
         self._latest_lidar: PointCloud | None = None
+        self._lidar_inbox: deque[tuple[float, float, float, float]] = deque(
+            maxlen=_MAX_LIDAR_INBOX_POINTS
+        )
+        self._last_lidar_valid_ts: float | None = None
 
         self._pending_motion: tuple[float, float] | None = None
         self._last_sent_motion: tuple[float, float] | None = None
@@ -188,6 +209,8 @@ class Esp32Interface:
             self._latest_imu = None
             self._latest_odom = None
             self._latest_lidar = None
+            self._lidar_inbox.clear()
+            self._last_lidar_valid_ts = None
             self._last_odom_esp_us = None
             self._pending_motion = None
             self._last_sent_motion = None
@@ -235,6 +258,9 @@ class Esp32Interface:
                 if thread is None or not thread.is_alive():
                     self._thread = None
                 self._healthy = False
+                self._latest_lidar = None
+                self._lidar_inbox.clear()
+                self._last_lidar_valid_ts = None
 
     def __enter__(self) -> Esp32Interface:
         self.start()
@@ -307,12 +333,49 @@ class Esp32Interface:
             return None
         return odom
 
-    def get_lidar_cloud(self) -> PointCloud | None:
-        """Return latest fresh LiDAR PointCloud, or None until Luna route is enabled."""
+    def _prune_stale_lidar_inbox_locked(self, now: float) -> None:
+        if not self._lidar_inbox:
+            return
+        max_age = self.config.max_cache_age_s
+        if all((now - row[3]) <= max_age for row in self._lidar_inbox):
+            return
+        fresh_rows = [row for row in self._lidar_inbox if (now - row[3]) <= max_age]
+        self._lidar_inbox.clear()
+        self._lidar_inbox.extend(fresh_rows)
+
+    def take_lidar_cloud(self) -> PointCloud | None:
+        """Atomically drain queued LiDAR points since the last take.
+
+        Returns None if LiDAR is unavailable or stale, PointCloud.empty(ts) if
+        the sensor is fresh with 0 fresh obstacle hits since the last drain, or
+        a PointCloud preserving each drained batch's exact sample timestamp in
+        column 3.
+        """
         with self._lock:
+            now = self._clock()
+            max_age = self.config.max_cache_age_s
+            last_ts = self._last_lidar_valid_ts
+            if last_ts is None or (now - last_ts) > max_age:
+                self._lidar_inbox.clear()
+                return None
+            rows = [row for row in self._lidar_inbox if (now - row[3]) <= max_age]
+            self._lidar_inbox.clear()
+        if not rows:
+            return PointCloud.empty(last_ts)
+        return PointCloud(
+            points=np.asarray(rows, dtype=np.float64),
+            timestamp=last_ts,
+        )
+
+    def get_lidar_cloud(self) -> PointCloud | None:
+        """Non-destructive peek of the latest fresh LiDAR batch, or None if stale/unavailable."""
+        with self._lock:
+            last_ts = self._last_lidar_valid_ts
             cloud = self._latest_lidar
-        if cloud is None or not self._is_fresh(cloud.timestamp):
+        if last_ts is None or not self._is_fresh(last_ts):
             return None
+        if cloud is None:
+            return PointCloud.empty(last_ts)
         return cloud
 
     # ------------------------------------------------------------------
@@ -373,7 +436,16 @@ class Esp32Interface:
                 pending.code = "NOT_CONNECTED"
                 return pending
             self._cmd_queue.put(pending)
-        if not pending.done.wait(timeout=max(0.0, float(timeout_s))):
+        try:
+            finished = pending.done.wait(timeout=max(0.0, float(timeout_s)))
+        except BaseException:
+            with self._lock:
+                if not pending.done.is_set():
+                    pending.cancelled = True
+                    pending.accepted = False
+                    pending.code = "CANCELLED"
+            raise
+        if not finished:
             with self._lock:
                 if pending.done.is_set():
                     return pending
@@ -541,6 +613,31 @@ class Esp32Interface:
         pending = self._send_command("odometry", "reset", {}, timeout_s=timeout_s)
         return (pending.accepted, pending.code)
 
+    def request_luna_start_sweep(self, timeout_s: float = 2.0) -> tuple[bool, str]:
+        """Start continuous TF-Luna pan-servo sweeping via the worker thread."""
+        pending = self._send_command("luna", "start_sweep", {}, timeout_s=timeout_s)
+        return (pending.accepted, pending.code)
+
+    def request_luna_stop_sweep(self, timeout_s: float = 2.0) -> tuple[bool, str]:
+        """Stop TF-Luna pan-servo sweeping and return the pan servo to 0 rad."""
+        pending = self._send_command("luna", "stop_sweep", {}, timeout_s=timeout_s)
+        return (pending.accepted, pending.code)
+
+    def request_luna_set_angle(
+        self, angle_rad: float, timeout_s: float = 2.0
+    ) -> tuple[bool, str]:
+        """Stop sweeping and command a specific TF-Luna pan-servo angle [rad]."""
+        angle = _to_finite_float(angle_rad)
+        if angle is None:
+            return (False, "INVALID_ARGUMENT")
+        pending = self._send_command(
+            "luna",
+            "set_angle",
+            {"angle_rad": angle},
+            timeout_s=timeout_s,
+        )
+        return (pending.accepted, pending.code)
+
     # ------------------------------------------------------------------
     # Worker thread & reply parsers
     # ------------------------------------------------------------------
@@ -631,6 +728,7 @@ class Esp32Interface:
                 self._last_motion_error = code
 
     def _poll_loop(self) -> None:
+        poll_tick = 0
         try:
             while not self._stop.is_set():
                 t_start = self._clock()
@@ -641,8 +739,13 @@ class Esp32Interface:
                     self._poll_imu()
                 if self.config.enable_odometry and not self._stop.is_set():
                     self._poll_odometry()
-                if self.config.enable_luna and not self._stop.is_set():
+                if (
+                    self.config.enable_luna
+                    and (poll_tick % self.config.luna_poll_divider == 0)
+                    and not self._stop.is_set()
+                ):
                     self._poll_luna()
+                poll_tick += 1
 
                 elapsed = self._clock() - t_start
                 sleep_s = self._period_s - elapsed
@@ -805,13 +908,20 @@ class Esp32Interface:
                 self._odom_reset_epoch = reset_epoch
 
     def _poll_luna(self) -> None:
-        # Placeholder until luna/get_snapshot is implemented on the ESP32.
         reply = self._client.request("luna", "get_snapshot", {})
         t_rx = self._clock()
         if not reply.get("accepted"):
+            with self._lock:
+                self._last_lidar_valid_ts = None
+                self._latest_lidar = None
+                self._lidar_inbox.clear()
             return
         data = reply.get("data")
         if not isinstance(data, dict):
+            with self._lock:
+                self._last_lidar_valid_ts = None
+                self._latest_lidar = None
+                self._lidar_inbox.clear()
             return
         age_us = _to_nonneg_int(data.get("age_us"))
         points_xy = data.get("points_xy_m")
@@ -822,14 +932,42 @@ class Esp32Interface:
             or not isinstance(points_xy, list)
         ):
             with self._lock:
+                self._last_lidar_valid_ts = None
                 self._latest_lidar = None
+                self._lidar_inbox.clear()
             return
+
         t_sample = t_rx - (age_us * 1e-6)
-        try:
-            cloud = PointCloud.from_xy(points_xy, PointTag.OBSTACLE, t_sample)
-        except (TypeError, ValueError):
-            with self._lock:
-                self._latest_lidar = None
-            return
+        tag_val = float(PointTag.OBSTACLE)
+        parsed_rows: list[tuple[float, float, float, float]] = []
+        for item in points_xy:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                with self._lock:
+                    self._last_lidar_valid_ts = None
+                    self._latest_lidar = None
+                    self._lidar_inbox.clear()
+                return
+            x = _to_finite_float(item[0])
+            y = _to_finite_float(item[1])
+            if x is None or y is None:
+                with self._lock:
+                    self._last_lidar_valid_ts = None
+                    self._latest_lidar = None
+                    self._lidar_inbox.clear()
+                return
+            parsed_rows.append((x, y, tag_val, t_sample))
+
+        if parsed_rows:
+            cloud = PointCloud(
+                points=np.asarray(parsed_rows, dtype=np.float64),
+                timestamp=t_sample,
+            )
+        else:
+            cloud = PointCloud.empty(t_sample)
+
         with self._lock:
+            self._prune_stale_lidar_inbox_locked(t_rx)
+            self._last_lidar_valid_ts = t_sample
             self._latest_lidar = cloud
+            if parsed_rows and (t_rx - t_sample) <= self.config.max_cache_age_s:
+                self._lidar_inbox.extend(parsed_rows)

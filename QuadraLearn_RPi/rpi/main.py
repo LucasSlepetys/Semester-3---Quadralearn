@@ -8,6 +8,9 @@ python -m rpi.main --pc-ip <PC-IP> --telemetry-port 5005
 avoidance algorithm 1 with ESP32 odometry/IMU and telemetry:
 python -m rpi.main --pc-ip <PC-IP> --telemetry-port 5005 --esp32-port /dev/serial0 --avoidance-phase 1 --odometry-shifting
 
+avoidance algorithm 1 with ESP32 odometry/IMU, TF-Luna LiDAR, and telemetry:
+python -m rpi.main --pc-ip <PC-IP> --telemetry-port 5005 --esp32-port /dev/serial0 --enable-luna --initial-mode autonomous --odometry-shifting
+
 avoidance algorithm 1 with teleop with telemetry:
 python -m rpi.main --pc-ip <PC-IP> --telemetry-port 5005 --initial-mode teleop --teleop-port 5006
 """
@@ -15,6 +18,7 @@ python -m rpi.main --pc-ip <PC-IP> --telemetry-port 5005 --initial-mode teleop -
 from __future__ import annotations
 
 import argparse
+import logging
 import math
 import time
 from collections.abc import Sequence
@@ -30,7 +34,7 @@ try:
         SensorSnapshot,
         SystemCoordinator,
     )
-    from rpi.esp32_comm.esp32_interface import Esp32Interface
+    from rpi.esp32_comm.esp32_interface import Esp32Interface, Esp32InterfaceConfig
     from rpi.navigation import AutonomousNavigator, NavigationConfig
     from rpi.pc_comm.telemetry_sender import RPiWifiSender, SenderConfig
     from rpi.pc_comm.teleop_receiver import RPiTeleopReceiver, TeleopReceiverConfig
@@ -53,6 +57,7 @@ except ImportError:
     )
     from esp32_comm.esp32_interface import (  # pyright: ignore[reportMissingImports]
         Esp32Interface,
+        Esp32InterfaceConfig,
     )
     from navigation import (  # pyright: ignore[reportMissingImports]
         AutonomousNavigator,
@@ -83,6 +88,7 @@ except ImportError:
         _CameraInterface = None
 
 CameraInterface: Any = _CameraInterface
+_LOGGER = logging.getLogger(__name__)
 
 __all__ = ["main", "parse_args", "run"]
 
@@ -149,6 +155,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "for USB-to-UART; omit to disable)."
         ),
     )
+    parser.add_argument(
+        "--enable-luna",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Enable TF-Luna LiDAR polling and autonomous pan-sweep control "
+            "(requires --esp32-port; default: disabled)."
+        ),
+    )
     args = parser.parse_args(argv)
 
     if args.pc_ip is not None:
@@ -159,6 +174,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         args.esp32_port = args.esp32_port.strip()
         if not args.esp32_port:
             parser.error("--esp32-port must not be empty")
+    if args.enable_luna and args.esp32_port is None:
+        parser.error("--enable-luna requires --esp32-port")
     if args.telemetry_port is not None and args.pc_ip is None:
         parser.error("--telemetry-port requires --pc-ip")
     if args.pc_ip is not None and args.telemetry_port is None:
@@ -184,6 +201,25 @@ def _initial_request_for_mode(initial_mode: str) -> TaskRequest | None:
     raise ValueError(f"Unsupported initial_mode: {initial_mode!r}")
 
 
+def _sync_luna_sweep_state(
+    esp32: Esp32Interface | None,
+    enable_luna: bool,
+    prev_state: SystemState,
+    curr_state: SystemState,
+) -> None:
+    """Start or stop ESP32 TF-Luna pan sweeping on AUTONOMOUS_SEARCH transitions."""
+    if esp32 is None or not enable_luna or prev_state == curr_state:
+        return
+    if curr_state == SystemState.AUTONOMOUS_SEARCH:
+        accepted, code = esp32.request_luna_start_sweep()
+        if not accepted:
+            _LOGGER.warning("Failed to start TF-Luna sweep: %s", code)
+    elif prev_state == SystemState.AUTONOMOUS_SEARCH:
+        accepted, code = esp32.request_luna_stop_sweep()
+        if not accepted:
+            _LOGGER.warning("Failed to stop TF-Luna sweep: %s", code)
+
+
 def run(
     pc_ip: str | None = None,
     telemetry_port: int | None = None,
@@ -193,6 +229,7 @@ def run(
     teleop_port: int | None = None,
     initial_mode: str = "autonomous",
     esp32_port: str | None = None,
+    enable_luna: bool = False,
 ) -> None:
     """Bootstrap hardware interfaces and run the timed SystemCoordinator loop."""
     if CameraInterface is None:
@@ -202,6 +239,8 @@ def run(
 
     pc_ip = pc_ip.strip() if pc_ip is not None else None
     esp32_port = esp32_port.strip() if esp32_port is not None else None
+    if enable_luna and not esp32_port:
+        raise ValueError("enable_luna=True requires a non-empty esp32_port")
     period_s = 1.0 / float(hz)
 
     memory = ObstacleMemory(ObstacleMemoryConfig(odometry_shifting=odometry_shifting))
@@ -217,7 +256,11 @@ def run(
         else None
     )
     esp32: Esp32Interface | None = (
-        Esp32Interface.from_port(esp32_port) if esp32_port is not None else None
+        Esp32Interface.from_port(
+            esp32_port, config=Esp32InterfaceConfig(enable_luna=enable_luna)
+        )
+        if esp32_port is not None
+        else None
     )
     cam = CameraInterface(
         target_hz=hz,
@@ -236,6 +279,7 @@ def run(
 
     coordinator = SystemCoordinator(tasks=tasks, telemetry_sender=sender)
     pending_request: TaskRequest | None = _initial_request_for_mode(initial_mode)
+    prev_state: SystemState = SystemState.IDLE
 
     try:
         if esp32 is not None:
@@ -251,12 +295,15 @@ def run(
                 t_now=t_now,
                 camera_cloud=camera_cloud,
                 goal_obs=goal_obs,
-                lidar_cloud=esp32.get_lidar_cloud() if esp32 is not None else None,
+                lidar_cloud=esp32.take_lidar_cloud() if esp32 is not None else None,
                 odom_pose=esp32.get_odom() if esp32 is not None else None,
             )
 
             coordinator.step(sensors, pending_request=pending_request)
             pending_request = None
+            curr_state = coordinator.state
+            _sync_luna_sweep_state(esp32, enable_luna, prev_state, curr_state)
+            prev_state = curr_state
 
             sleep_s = max(0.0, period_s - (time.monotonic() - t_now))
             if sleep_s > 0.0:
@@ -264,12 +311,47 @@ def run(
     except KeyboardInterrupt:
         pass
     finally:
-        coordinator.shutdown()
-        cam.stop()
-        if esp32 is not None:
-            esp32.stop()
-        if sender is not None:
-            sender.close()
+        try:
+            coordinator.shutdown()
+        except Exception:
+            _LOGGER.warning("Exception during coordinator shutdown", exc_info=True)
+        try:
+            cam.stop()
+        except Exception:
+            _LOGGER.warning("Exception while stopping camera", exc_info=True)
+        try:
+            if esp32 is not None:
+                try:
+                    if enable_luna and esp32.is_healthy:
+                        try:
+                            accepted, code = esp32.request_luna_stop_sweep()
+                            if not accepted:
+                                _LOGGER.warning(
+                                    "Failed to stop TF-Luna sweep during shutdown: %s",
+                                    code,
+                                )
+                        except Exception:
+                            _LOGGER.warning(
+                                "Exception while stopping TF-Luna sweep during shutdown",
+                                exc_info=True,
+                            )
+                finally:
+                    try:
+                        esp32.stop()
+                    except Exception:
+                        _LOGGER.warning(
+                            "Exception while stopping ESP32 interface",
+                            exc_info=True,
+                        )
+        finally:
+            if sender is not None:
+                try:
+                    sender.close()
+                except Exception:
+                    _LOGGER.warning(
+                        "Exception while closing telemetry sender",
+                        exc_info=True,
+                    )
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -284,6 +366,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             teleop_port=args.teleop_port,
             initial_mode=args.initial_mode,
             esp32_port=args.esp32_port,
+            enable_luna=args.enable_luna,
         )
     except KeyboardInterrupt:
         pass

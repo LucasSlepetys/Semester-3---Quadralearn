@@ -56,7 +56,8 @@ int tf_luna_uart_init(int uart_num, int rx_gpio, uint32_t baud_rate)
         return 0;
     }
 
-    /* Deliver 9-byte frames promptly instead of waiting for hardware FIFO full threshold. */
+    /* Deliver 9-byte frames promptly instead of waiting for default hardware FIFO full threshold. */
+    uart_set_rx_full_threshold(port, 9);
     uart_set_rx_timeout(port, 2);
 
     g_port = port;

@@ -63,6 +63,8 @@ typedef struct {
     uint64_t pot_sample_period_us;      /**< Potentiometer sampling period [us], default 10000 (100 Hz). */
     uint64_t sweep_step_period_us;      /**< Sweep update period [us], default 20000 (50 Hz). */
     uint64_t max_sensor_age_us;         /**< Maximum age for TF-Luna and IMU samples [us], default 250000. */
+    uint64_t max_point_age_us;          /**< Maximum retention age for buffered obstacle points [us], default 500000. */
+    uint64_t min_point_interval_us;     /**< Minimum interval between buffered obstacle points [us], default 40000 (25 Hz; 0 = disabled). */
     uint32_t max_uart_bytes_per_update; /**< Hard per-tick UART RX drain cap [bytes], default 64. */
 } LunaSettings;
 

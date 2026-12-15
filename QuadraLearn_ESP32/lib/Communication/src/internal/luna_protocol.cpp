@@ -1,15 +1,30 @@
 /*
- * Draft production JSON adapter for module "luna".
+ * Production JSON adapter for module "luna".
  * Mirrors lib/Communication/src/internal/odometry_protocol.cpp and matches
  * QuadraLearn_RPi/rpi/esp32_comm/esp32_interface.py _poll_luna().
  *
  * Non-blocking: copies cached snapshot metadata; get_snapshot drains buffered
  * obstacle points via luna_service_take_points() only when quality == VALID.
+ * Rounds points_xy_m to 1 mm (3 decimal places) and servo_angle_rad to 4
+ * decimal places to stay within the 115200-baud UART bandwidth budget.
  */
-#include "luna_protocol_draft.h"
+#include "luna_protocol.h"
 #include "luna_service.h"
 #include <math.h>
 #include <string.h>
+
+static double round_decimals(double value, double scale)
+{
+    if (!isfinite(value)) {
+        return value;
+    }
+    double scaled = value * scale;
+    if (!isfinite(scaled)) {
+        return value;
+    }
+    double rounded = round(scaled) / scale;
+    return (rounded == 0.0) ? 0.0 : rounded;
+}
 
 static int add_number(cJSON *obj, const char *name, double value)
 {
@@ -75,7 +90,8 @@ static int write_snapshot(cJSON *data,
         return 0;
     }
 
-    if (!add_number(data, "servo_angle_rad", (double)snap->servo_angle_rad)) {
+    if (!add_number(data, "servo_angle_rad",
+                    round_decimals((double)snap->servo_angle_rad, 10000.0))) {
         return 0;
     }
     if (cJSON_AddBoolToObject(data, "sweeping", snap->sweeping ? 1 : 0) == NULL) {
@@ -96,8 +112,10 @@ static int write_snapshot(cJSON *data,
             if (pair == NULL) {
                 return 0;
             }
-            cJSON *jx = cJSON_CreateNumber((double)points[i].x_m);
-            cJSON *jy = cJSON_CreateNumber((double)points[i].y_m);
+            double rx = round_decimals((double)points[i].x_m, 1000.0);
+            double ry = round_decimals((double)points[i].y_m, 1000.0);
+            cJSON *jx = cJSON_CreateNumber(rx);
+            cJSON *jy = cJSON_CreateNumber(ry);
             if (jx == NULL || jy == NULL) {
                 cJSON_Delete(jx);
                 cJSON_Delete(jy);

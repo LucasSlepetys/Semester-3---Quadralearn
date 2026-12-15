@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 
+import numpy as np
+
 try:
     from ..contracts import (
         MotionCommand,
@@ -83,6 +85,20 @@ class SystemCoordinator:
             return True
         return False
 
+    @staticmethod
+    def _combine_sensor_clouds(sensors: SensorSnapshot) -> PointCloud:
+        lidar = sensors.lidar_cloud
+        camera = sensors.camera_cloud
+        if lidar is None or len(lidar) == 0:
+            return camera
+        if len(camera) == 0:
+            return lidar
+        merged = np.vstack((lidar.points, camera.points))
+        return PointCloud(
+            points=merged,
+            timestamp=max(lidar.timestamp, camera.timestamp),
+        )
+
     def _dispatch(
         self,
         cmd: MotionCommand,
@@ -96,7 +112,7 @@ class SystemCoordinator:
             cloud = (
                 step_point_cloud
                 if step_point_cloud is not None
-                else sensors.camera_cloud  # needs adding the lidar cloud
+                else self._combine_sensor_clouds(sensors)
             )
             self._telemetry_sender.send(
                 TelemetryPacket(

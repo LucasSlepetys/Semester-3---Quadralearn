@@ -1,14 +1,15 @@
 /*
- * Executed runtime unit tests for internal/luna_protocol_draft.cpp:
+ * Executed runtime unit tests for Communication/src/internal/luna_protocol.cpp:
  *  - All 4 commands: get_snapshot, start_sweep, stop_sweep, set_angle
  *  - Parameter validation (missing/unexpected/wrong-type/non-finite/OOB -> COMM_BAD_PARAMS)
  *  - Uninitialized vs HW init error consistency (LUNA_NOT_INITIALIZED vs LUNA_HW_ERROR)
+ *  - 1 mm (3-decimal) point rounding, 4-decimal servo_angle_rad rounding, -0.0 normalization
  *  - Lossless post-encode point draining & OOM leak-free failure injection
  *  - Wire JSON emission helper for end-to-end verification with RPi Esp32Interface._poll_luna()
  */
 #include "test_common.h"
 #include "host_cjson.h"
-#include "internal/luna_protocol_draft.h"
+#include "internal/luna_protocol.h"
 
 static bool assert_str_field(const cJSON *obj, const char *key, const char *expected)
 {
@@ -98,6 +99,7 @@ static bool test_protocol_get_snapshot_draining_and_open_space(void)
     host_cjson_reset_stats();
 
     LunaSettings s = test_make_valid_settings();
+    s.min_point_interval_us = 0ULL;
     TEST_ASSERT(luna_service_initialize(&s) == 1);
 
     cJSON *empty = cJSON_CreateObject();
@@ -133,9 +135,9 @@ static bool test_protocol_get_snapshot_draining_and_open_space(void)
     const cJSON *pt1 = cJSON_GetArrayItem(pts, 1);
     TEST_ASSERT(cJSON_GetArraySize(pt0) == 2);
     TEST_ASSERT(cJSON_GetArraySize(pt1) == 2);
-    TEST_ASSERT_NEAR(cJSON_GetArrayItem(pt0, 0)->valuedouble, 1.2290, 1e-4);
-    TEST_ASSERT_NEAR(cJSON_GetArrayItem(pt0, 1)->valuedouble, -0.0054, 1e-4);
-    TEST_ASSERT_NEAR(cJSON_GetArrayItem(pt1, 0)->valuedouble, 2.2290, 1e-4);
+    TEST_ASSERT_NEAR(cJSON_GetArrayItem(pt0, 0)->valuedouble, 1.229, 1e-12);
+    TEST_ASSERT_NEAR(cJSON_GetArrayItem(pt0, 1)->valuedouble, -0.005, 1e-12);
+    TEST_ASSERT_NEAR(cJSON_GetArrayItem(pt1, 0)->valuedouble, 2.229, 1e-12);
     cJSON_Delete(data);
     data = NULL;
 
@@ -190,6 +192,7 @@ static bool test_protocol_set_angle_validation_and_recovery(void)
     host_cjson_reset_stats();
 
     LunaSettings s = test_make_valid_settings();
+    s.min_point_interval_us = 0ULL;
     TEST_ASSERT(luna_service_initialize(&s) == 1);
 
     cJSON *empty = cJSON_CreateObject();
@@ -315,6 +318,7 @@ static bool test_protocol_oom_lossless_and_leak_free(void)
     host_cjson_reset_stats();
 
     LunaSettings s = test_make_valid_settings();
+    s.min_point_interval_us = 0ULL;
     TEST_ASSERT(luna_service_initialize(&s) == 1);
 
     LocomotionStatus walk = test_make_walking(0.15, true);
@@ -372,6 +376,7 @@ void emit_luna_protocol_wire_samples(void)
     host_cjson_reset_stats();
 
     LunaSettings s = test_make_valid_settings();
+    s.min_point_interval_us = 0ULL;
     (void)luna_service_initialize(&s);
     cJSON *empty = cJSON_CreateObject();
     cJSON *data = NULL;
@@ -424,10 +429,95 @@ void emit_luna_protocol_wire_samples(void)
     cJSON_Delete(empty);
 }
 
+static bool test_protocol_json_rounding_and_negative_zero(void)
+{
+    mock_luna_hw_reset();
+    host_cjson_reset_stats();
+
+    /* Configure mount_y_m = -0.0004f so raw y_m rounds to -0.0 before normalization. */
+    LunaSettings s = test_make_valid_settings();
+    s.mount_y_m = -0.0004f;
+    s.min_point_interval_us = 0ULL;
+    TEST_ASSERT(luna_service_initialize(&s) == 1);
+
+    cJSON *empty = cJSON_CreateObject();
+    cJSON *data = NULL;
+    LocomotionStatus walk = test_make_walking(0.15, true);
+    char wire[1024];
+
+    /* 1. Tiny negative servo_angle_rad (-0.00004 rad) & tiny negative y_m (-0.0004 m) -> +0.0 (no "-0"). */
+    float tiny_neg_angle = -0.00004f;
+    mock_servo_set_pot_v(s.home_v + (tiny_neg_angle / s.rad_per_v));
+    ImuSnapshot imu = test_make_imu(0.0, 0.0, 100000ULL);
+    mock_uart_push_packet(100U, 1000U, 0);
+    luna_service_update(&imu, &walk, 100000ULL);
+
+    TEST_ASSERT(luna_protocol_handle("get_snapshot", empty, 101000ULL, &data) == NULL);
+    const cJSON *ang_item = cJSON_GetObjectItemCaseSensitive(data, "servo_angle_rad");
+    TEST_ASSERT(cJSON_IsNumber(ang_item));
+    TEST_ASSERT(ang_item->valuedouble == 0.0);
+    TEST_ASSERT(!signbit(ang_item->valuedouble));
+
+    const cJSON *pts = cJSON_GetObjectItemCaseSensitive(data, "points_xy_m");
+    TEST_ASSERT(cJSON_GetArraySize(pts) == 1);
+    const cJSON *pt0 = cJSON_GetArrayItem(pts, 0);
+    double x0 = cJSON_GetArrayItem(pt0, 0)->valuedouble;
+    double y0 = cJSON_GetArrayItem(pt0, 1)->valuedouble;
+    TEST_ASSERT_NEAR(x0, 1.229, 1e-12);
+    TEST_ASSERT(y0 == 0.0);
+    TEST_ASSERT(!signbit(y0));
+
+    TEST_ASSERT(host_cjson_serialize(data, wire, sizeof(wire)) == 1);
+    TEST_ASSERT(strstr(wire, "-0") == NULL);
+    TEST_ASSERT(strstr(wire, "\"points_xy_m\":[[1.229,0]]") != NULL);
+    cJSON_Delete(data);
+    data = NULL;
+
+    /* 2. Fractional servo_angle_rad (0.123456 rad) rounds to 4 decimals (0.1235),
+     *    and projected point coordinates round to 1 mm (3 decimals).
+     */
+    float frac_angle = 0.123456f;
+    mock_servo_set_pot_v(s.home_v + (frac_angle / s.rad_per_v));
+    imu = test_make_imu(0.0, 0.0, 110000ULL);
+    mock_uart_push_packet(123U, 1000U, 0);
+    luna_service_update(&imu, &walk, 110000ULL);
+
+    TEST_ASSERT(luna_protocol_handle("get_snapshot", empty, 111000ULL, &data) == NULL);
+    ang_item = cJSON_GetObjectItemCaseSensitive(data, "servo_angle_rad");
+    TEST_ASSERT(cJSON_IsNumber(ang_item));
+    TEST_ASSERT_NEAR(ang_item->valuedouble, 0.1235, 1e-12);
+
+    pts = cJSON_GetObjectItemCaseSensitive(data, "points_xy_m");
+    TEST_ASSERT(cJSON_GetArraySize(pts) == 1);
+    pt0 = cJSON_GetArrayItem(pts, 0);
+    x0 = cJSON_GetArrayItem(pt0, 0)->valuedouble;
+    y0 = cJSON_GetArrayItem(pt0, 1)->valuedouble;
+    TEST_ASSERT_NEAR(x0 * 1000.0, round(x0 * 1000.0), 1e-9);
+    TEST_ASSERT_NEAR(y0 * 1000.0, round(y0 * 1000.0), 1e-9);
+    cJSON_Delete(data);
+    data = NULL;
+
+    /* 3. ADC fault still serializes servo_angle_rad as JSON null. */
+    mock_servo_set_pot_fail(1);
+    imu = test_make_imu(0.0, 0.0, 120000ULL);
+    luna_service_update(&imu, &walk, 120000ULL);
+    TEST_ASSERT(luna_protocol_handle("get_snapshot", empty, 121000ULL, &data) == NULL);
+    TEST_ASSERT(cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(data, "servo_angle_rad")));
+    TEST_ASSERT(host_cjson_serialize(data, wire, sizeof(wire)) == 1);
+    TEST_ASSERT(strstr(wire, "\"servo_angle_rad\":null") != NULL);
+    cJSON_Delete(data);
+    data = NULL;
+
+    cJSON_Delete(empty);
+    TEST_ASSERT(host_cjson_live_allocs() == 0);
+    return true;
+}
+
 void run_luna_protocol_tests(void)
 {
     RUN_TEST(test_protocol_envelope_and_uninitialized);
     RUN_TEST(test_protocol_get_snapshot_draining_and_open_space);
     RUN_TEST(test_protocol_set_angle_validation_and_recovery);
     RUN_TEST(test_protocol_oom_lossless_and_leak_free);
+    RUN_TEST(test_protocol_json_rounding_and_negative_zero);
 }

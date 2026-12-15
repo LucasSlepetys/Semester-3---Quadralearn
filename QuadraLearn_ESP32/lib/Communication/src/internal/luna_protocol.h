@@ -1,12 +1,12 @@
 /**
- * @file luna_protocol_draft.h
- * @brief Ready-to-wire UART JSON adapter for module "luna".
+ * @file luna_protocol.h
+ * @brief Production UART JSON adapter for module "luna".
  *
  * Mirrors lib/Communication/src/internal/odometry_protocol.h so request_router.cpp
- * can dispatch "luna" requests directly once firmware integration is enabled.
+ * can dispatch "luna" requests directly.
  */
-#ifndef QUADRALEARN_LUNA_PROTOCOL_DRAFT_H
-#define QUADRALEARN_LUNA_PROTOCOL_DRAFT_H
+#ifndef QUADRALEARN_LUNA_PROTOCOL_H
+#define QUADRALEARN_LUNA_PROTOCOL_H
 
 #include <stdint.h>
 #include "cJSON.h"
@@ -37,4 +37,4 @@ const char *luna_protocol_handle(const char *command,
 }
 #endif
 
-#endif /* QUADRALEARN_LUNA_PROTOCOL_DRAFT_H */
+#endif /* QUADRALEARN_LUNA_PROTOCOL_H */

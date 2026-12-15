@@ -41,6 +41,8 @@ class VisualizerConfig:
     point_size: int = 12
     obstacle_color: str = "tab:blue"
     boundary_color: str = "red"
+    obstacle_marker: str = "^"
+    boundary_marker: str = "o"
 
     def __post_init__(self) -> None:
         max_range: Any = self.max_range_m
@@ -66,6 +68,7 @@ class PointCloudVisualizer:
         self._goal_artist: Any = None
         self._nav_text: Any = None
         self._goal_text: Any = None
+        self._points_text: Any = None
 
     def start_visualization(self) -> None:
         """Open the Matplotlib figure window (idempotent if already open)."""
@@ -82,13 +85,15 @@ class PointCloudVisualizer:
         self._obstacle_artist = self._ax.scatter(
             [],
             [],
+            marker=self.config.obstacle_marker,
             s=self.config.point_size,
             c=self.config.obstacle_color,
-            label="Obstacle (walls)",
+            label="Obstacle (LiDAR)",
         )
         self._boundary_artist = self._ax.scatter(
             [],
             [],
+            marker=self.config.boundary_marker,
             s=self.config.point_size,
             c=self.config.boundary_color,
             label="Boundary (tape)",
@@ -131,6 +136,17 @@ class PointCloudVisualizer:
             family="monospace",
             bbox=hud_bbox,
         )
+        self._points_text = self._ax.text(
+            0.98,
+            0.98,
+            self._format_points_text(0, 0),
+            transform=self._ax.transAxes,
+            va="top",
+            ha="right",
+            fontsize=8,
+            family="monospace",
+            bbox=hud_bbox,
+        )
 
         self._fig.canvas.mpl_connect("close_event", self._on_close)
         self._refresh()
@@ -146,17 +162,16 @@ class PointCloudVisualizer:
 
         xy = packet.point_cloud.xy
         tags = packet.point_cloud.tags
-        self._obstacle_artist.set_offsets(
-            self._to_screen(xy[tags == PointTag.OBSTACLE])
-        )
-        self._boundary_artist.set_offsets(
-            self._to_screen(xy[tags == PointTag.BOUNDARY])
-        )
+        obs_xy = xy[tags == PointTag.OBSTACLE]
+        bnd_xy = xy[tags == PointTag.BOUNDARY]
+        self._obstacle_artist.set_offsets(self._to_screen(obs_xy))
+        self._boundary_artist.set_offsets(self._to_screen(bnd_xy))
         self._update_goal_artist(packet.goal)
         self._nav_text.set_text(
             self._format_nav_text(packet.nav_state, packet.motion_command)
         )
         self._goal_text.set_text(self._format_goal_text(packet.goal))
+        self._points_text.set_text(self._format_points_text(len(obs_xy), len(bnd_xy)))
         self._refresh()
 
     def pump_events(self) -> None:
@@ -187,6 +202,7 @@ class PointCloudVisualizer:
         self._goal_artist = None
         self._nav_text = None
         self._goal_text = None
+        self._points_text = None
         if fig is not None:
             try:
                 plt.close(fig)
@@ -278,6 +294,10 @@ class PointCloudVisualizer:
                 f"t: {goal.timestamp:.2f} s",
             )
         )
+
+    @staticmethod
+    def _format_points_text(obstacle_count: int, boundary_count: int) -> str:
+        return f"Obs: {obstacle_count}\nBnd: {boundary_count}"
 
     def _refresh(self) -> None:
         try:

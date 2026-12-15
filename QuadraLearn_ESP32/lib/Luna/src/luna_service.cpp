@@ -36,6 +36,8 @@ typedef struct {
     uint64_t last_valid_rx_us;
     uint32_t rx_frames_ok;
     uint32_t rx_checksum_errors;
+    int has_pushed_point;
+    uint64_t last_point_push_us;
 
     int pot_sampled_once;
     uint64_t last_pot_sample_us;
@@ -141,6 +143,7 @@ static int validate_settings(const LunaSettings *s)
         s->pot_sample_period_us == 0ULL ||
         s->sweep_step_period_us == 0ULL ||
         s->max_sensor_age_us == 0ULL ||
+        s->max_point_age_us == 0ULL ||
         s->max_uart_bytes_per_update == 0U ||
         s->max_uart_bytes_per_update > LUNA_MAX_UART_CHUNK_BYTES) {
         return 0;
@@ -240,6 +243,8 @@ LunaSettings luna_settings_default(void)
     s.pot_sample_period_us = 10000ULL;
     s.sweep_step_period_us = 20000ULL;
     s.max_sensor_age_us = 250000ULL;
+    s.max_point_age_us = 500000ULL;
+    s.min_point_interval_us = 40000ULL;
     s.max_uart_bytes_per_update = 64U;
 
     return s;
@@ -411,7 +416,17 @@ void luna_service_update(const ImuSnapshot *imu,
             g_svc.has_valid_rx = 1;
             g_svc.last_valid_rx_us = now_us;
 
-            if (imu_ok && hw_ok) {
+            int point_due = 0;
+            if (g_svc.settings.min_point_interval_us == 0ULL || !g_svc.has_pushed_point) {
+                point_due = 1;
+            } else if (now_us < g_svc.last_point_push_us) {
+                /* Re-anchor on non-monotonic clock jump so point emission never freezes. */
+                point_due = 1;
+            } else if ((now_us - g_svc.last_point_push_us) >= g_svc.settings.min_point_interval_us) {
+                point_due = 1;
+            }
+
+            if (imu_ok && hw_ok && point_due) {
                 uint64_t target_time_us = (now_us >= g_svc.settings.delay_us)
                                               ? (now_us - g_svc.settings.delay_us)
                                               : 0ULL;
@@ -433,6 +448,8 @@ void luna_service_update(const ImuSnapshot *imu,
                         pt.y_m = y_m;
                         pt.sampled_at_us = now_us;
                         luna_point_buffer_push(&g_svc.point_buf, &pt);
+                        g_svc.has_pushed_point = 1;
+                        g_svc.last_point_push_us = now_us;
                     }
                 }
             }
@@ -440,7 +457,7 @@ void luna_service_update(const ImuSnapshot *imu,
     }
 
     /* 4. Expire stale buffered points and evaluate truthful service status and measurement quality. */
-    luna_point_buffer_expire(&g_svc.point_buf, now_us, g_svc.settings.max_sensor_age_us);
+    luna_point_buffer_expire(&g_svc.point_buf, now_us, g_svc.settings.max_point_age_us);
 
     int rx_fresh = g_svc.has_valid_rx &&
                    (now_us >= g_svc.last_valid_rx_us) &&
@@ -450,14 +467,17 @@ void luna_service_update(const ImuSnapshot *imu,
         g_svc.status = LUNA_SVC_HW_ERROR;
         g_svc.quality = MEASUREMENT_READ_ERROR;
         luna_point_buffer_clear(&g_svc.point_buf);
+        g_svc.has_pushed_point = 0;
     } else if (!rx_fresh) {
         g_svc.status = LUNA_SVC_NO_SIGNAL;
         g_svc.quality = MEASUREMENT_UNAVAILABLE;
         luna_point_buffer_clear(&g_svc.point_buf);
+        g_svc.has_pushed_point = 0;
     } else if (!imu_ok) {
         g_svc.status = LUNA_SVC_IMU_UNAVAILABLE;
         g_svc.quality = MEASUREMENT_UNAVAILABLE;
         luna_point_buffer_clear(&g_svc.point_buf);
+        g_svc.has_pushed_point = 0;
     } else {
         g_svc.status = LUNA_SVC_OK;
         g_svc.quality = MEASUREMENT_VALID;
@@ -528,6 +548,7 @@ int luna_service_stop_sweep(void)
         g_svc.status = LUNA_SVC_HW_ERROR;
         g_svc.quality = MEASUREMENT_READ_ERROR;
         luna_point_buffer_clear(&g_svc.point_buf);
+        g_svc.has_pushed_point = 0;
         return 0;
     }
     g_svc.sweep_angle_rad = 0.0f;
@@ -558,6 +579,7 @@ int luna_service_set_servo_angle(float angle_rad)
         g_svc.status = LUNA_SVC_HW_ERROR;
         g_svc.quality = MEASUREMENT_READ_ERROR;
         luna_point_buffer_clear(&g_svc.point_buf);
+        g_svc.has_pushed_point = 0;
         return 0;
     }
     g_svc.sweep_angle_rad = angle_rad;
