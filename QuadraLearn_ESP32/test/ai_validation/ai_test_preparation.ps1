@@ -14,6 +14,7 @@ $sources=@((Join-Path $PSScriptRoot 'ai_preparation_test.cpp'))
 foreach($name in @('Locomotion\src\locomotion.cpp','Locomotion\src\internal\standing_posture.cpp',
     'Locomotion\src\internal\posture_controller.cpp','Locomotion\src\internal\attitude_correction.cpp',
     'Locomotion\src\internal\crawl_plan.cpp','Locomotion\src\internal\crawl_controller.cpp',
+    'Locomotion\src\internal\trot_controller.cpp',
     'Locomotion\src\internal\support_shift.cpp','Locomotion\src\internal\support_step.cpp',
     'Communication\src\communication.cpp','Communication\src\request_router.cpp',
     'Communication\src\internal\locomotion_protocol.cpp','Communication\src\internal\sensor_protocol.cpp',
@@ -24,6 +25,7 @@ foreach($name in @('Locomotion\src\locomotion.cpp','Locomotion\src\internal\stan
     'Configuration\src\installed_endpoints.cpp','Configuration\src\locomotion_settings.cpp',
     'Configuration\src\communication_settings.cpp')) { $sources+=Join-Path $libRoot $name }
 $sources+=Join-Path $jsonRoot 'cJSON.c'
+$sources+=Join-Path $PSScriptRoot 'ai_router_stubs.cpp'
 $out=Join-Path ([System.IO.Path]::GetTempPath()) ('QuadraLearn-AI-Preparation-'+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $out | Out-Null
 $binary=Join-Path $out 'preparation.exe'
@@ -78,12 +80,18 @@ try {
     $appSources+=Join-Path $firmwareRoot 'src\bench\servo_test\servo_test_app.cpp'
     $appSources+=Join-Path $firmwareRoot 'src\robot\robot_runtime.cpp'
     $appSources+=Join-Path $firmwareRoot 'src\robot\team.cpp'
+    $appSources+=@(Get-ChildItem (Join-Path $libRoot 'Odometry\src') -Filter '*.cpp' -Recurse | Select-Object -ExpandProperty FullName)
 
     $appBinary=Join-Path $out 'robot_application.exe'
     & $CppCompiler '-std=c++11' '-Wall' '-Wextra' '-Werror' '-pedantic' @appIncludes @appSources '-o' $appBinary
     if($LASTEXITCODE -ne 0) { throw 'AI application build failed; see compiler output above.' }
     & $appBinary
     if($LASTEXITCODE -ne 0) { throw 'AI normal application checks failed.' }
+    $trotAppBinary=Join-Path $out 'trot_application.exe'
+    & $CppCompiler '-std=c++11' '-Wall' '-Wextra' '-Werror' '-pedantic' '-DAI_TROT_RUNTIME' @appIncludes @appSources '-o' $trotAppBinary
+    if($LASTEXITCODE -ne 0) { throw 'Trot application build failed.' }
+    & $trotAppBinary
+    if($LASTEXITCODE -ne 0) { throw 'Trot application test failed.' }
     $trialAppSources=$appSources+@((Join-Path $firmwareRoot 'src\bench\support_step\support_step_app.cpp'))
     $trialAppBinary=Join-Path $out 'support_application.exe'
     & $CppCompiler '-std=c++11' '-Wall' '-Wextra' '-Werror' '-pedantic' '-DQUADRALEARN_SUPPORT_STEP' @appIncludes @trialAppSources '-o' $trialAppBinary

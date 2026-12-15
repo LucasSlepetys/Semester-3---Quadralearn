@@ -140,7 +140,7 @@ static void commands_case(void)
     RequestContext r=request();MotionCommand bad={1,0};
     CHECK(locomotion_set_motion(&r,&bad).code==LOCO_RATE_LIMIT);
     CHECK(state().requested_motion.forward_m_s==.0005);
-    CHECK(locomotion_select_gait(&r,GAIT_TROT).code==LOCO_UNSUPPORTED_GAIT);
+    CHECK(locomotion_select_gait(&r,GAIT_TROT).code==LOCO_NOT_ALLOWED);
     for(int n=0;n<30000 && state().crawl.phase!=CRAWL_MOVE;n++) control();
     CHECK(state().crawl.phase==CRAWL_MOVE);
     CrawlStatus held=state().crawl;

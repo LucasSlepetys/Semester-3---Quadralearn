@@ -40,6 +40,18 @@ typedef struct {
     unsigned lookahead_points_per_update; /**< Small fixed work budget, no blocking rehearsal. */
 } CrawlSettings;
 
+/** Diagonal trot. Each frame is one 50 Hz command interval. */
+typedef struct {
+    unsigned swing_frames, overlap_frames;
+    double lift_m, forward_m_s, yaw_rad_s;
+    double accel_m_s2, yaw_accel_rad_s2, joint_rate_rad_s;
+    double trim_forward_m, trim_left_m;
+    double min_joint_margin_rad, max_line_error_m;
+    double tilt_rad, tracking_error_rad;
+    uint64_t tracking_timeout_us, max_run_us;
+    unsigned initial_percent;
+} TrotSettings;
+
 /** Keep this record and its referenced configuration alive while Locomotion runs. */
 typedef struct LocomotionConfig {
     const RobotGeometry *geometry;
@@ -55,6 +67,7 @@ typedef struct LocomotionConfig {
     double posture_angle_speed_rad_s;
     double posture_min_duration_s;
     AttitudeCorrectionSettings attitude; /**< Grounded correction; no new sensor service. */
+    TrotSettings trot;
     CrawlSettings crawl; /**< Shared repeating crawl and nominal restoration. */
     SupportShiftSettings support; /**< Shared shift and foot-path defaults. */
 } LocomotionConfig;

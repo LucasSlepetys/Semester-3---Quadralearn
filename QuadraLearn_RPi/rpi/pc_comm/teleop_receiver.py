@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import socket
 from dataclasses import dataclass
 from typing import Any
@@ -10,6 +11,7 @@ __all__ = [
     "ALLOWED_TELEOP_KEYS",
     "RPiTeleopReceiver",
     "TeleopReceiverConfig",
+    "trot_teleop_limits",
 ]
 
 ALLOWED_TELEOP_KEYS: frozenset[str] = frozenset(
@@ -22,6 +24,21 @@ ALLOWED_TELEOP_KEYS: frozenset[str] = frozenset(
 )
 
 _UDP_READ_BUFFER_BYTES = 65535
+
+
+def trot_teleop_limits(settings: dict[str, Any], percent: int | None) -> tuple[float, float, int]:
+    """Scale WASD using firmware-advertised SI limits. Gait changes use acknowledged HTTP.
+
+    The latest-wins UDP reader deliberately cannot arm, stop or switch gaits.
+    """
+    pct = settings.get("initial_percent") if percent is None else percent
+    if type(pct) is not int or not 1 <= pct <= 100:
+        raise ValueError("Expected an integer speed percentage between 1 and 100")
+    fwd, yaw = settings.get("forward_m_s"), settings.get("yaw_rad_s")
+    for value in (fwd, yaw):
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError("Invalid or missing ESP32 trot limits")
+    return fwd * (pct / 100), yaw * (pct / 100), pct
 
 
 def _reject_json_constant(value: str) -> Any:

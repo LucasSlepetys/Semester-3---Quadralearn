@@ -20,7 +20,7 @@ _NO_ARG = {
     "floor": "confirm_on_floor",
     "start": "start",
     "pause": "pause",
-    "stop": "pause",
+    "stop": "home_stop",
     "home": "home_stop",
     "disable_pwm": "disable_pwm",
     "odom_reset": "odom_reset",
@@ -41,7 +41,7 @@ _DEMO = {
     "duration": ("duration_s", "pos"),
     "cycles": ("cycles", "int"),
 }
-_HELP = "Commands: status | prepare | floor | start | pause | stop | home | disable_pwm | odom_reset | teleop | quit\n  auto [phase1|phase2] [yaw=on|off] | luna start|stop|angle <deg>\n  goal [dist=X] [deg=Y] [time=T] [odom=on|off] [speed=V] [turn=W] | demo r1|r2|r7 [stand=S] [cycles=N] [duration=T]"
+_HELP = "Commands: status | prepare | floor | gait crawl | gait trot [1-100] | start | pause (keep Start) | stop/home (land and disarm Start) | disable_pwm | odom_reset | teleop | quit\n  auto [phase1|phase2] [yaw=on|off] | luna start|stop|angle <deg>\n  goal [dist=X] [deg=Y] [time=T] [odom=on|off] [speed=V] [turn=W] | demo r1|r2|r7 [stand=S] [cycles=N] [duration=T]"
 
 
 def _conv(raw: str, kind: str, name: str) -> Any:
@@ -138,6 +138,17 @@ def parse_command(line: str) -> tuple[str, dict[str, Any]] | None:
         if rest:
             raise ValueError(f"Usage: {verb}")
         return (_NO_ARG[verb], {})
+    if verb == "gait":
+        args = [v.lower() for v in rest]
+        if args == ["crawl"]:
+            return ("select_gait", {"gait": "crawl"})
+        if args == ["trot"]:
+            return ("select_gait", {"gait": "trot"})
+        if len(args) == 2 and args[0] == "trot" and args[1].isascii() and args[1].isdigit():
+            percent = int(args[1])
+            if 1 <= percent <= 100:
+                return ("select_gait", {"gait": "trot", "percent": percent})
+        raise ValueError("Usage: gait crawl | gait trot [1-100]. Use stop first if armed.")
     if verb == "auto":
         params: dict[str, Any] = {}
         for tok in rest:
@@ -199,9 +210,16 @@ def format_status(status: dict[str, Any]) -> str:
     )
     lines = [
         f"Coord: {status.get('state', '--')} / {status.get('event', '--')} / nav={status.get('nav_state')} | {status.get('message', '')}",
-        f"ESP32: {e.get('locomotion_state')} prep={e.get('prepared')} floor={e.get('floor_confirmed')} start={e.get('start_active')} pwm={e.get('pwm_state')} odom={odom_s}",
+        f"ESP32: {e.get('locomotion_state')} prep={e.get('prepared')} floor={e.get('floor_confirmed')} start={e.get('start_active')} gait={e.get('gait')} pwm={e.get('pwm_state')} odom={odom_s}",
         f"Sensors: imu={s.get('imu')} odom={s.get('odom')} cam={s.get('camera')} luna={s.get('luna')} | Cfg: {c.get('avoidance_mode')} yaw={c.get('yaw_comp')} dry={c.get('dry_run')}",
     ]
+    if e.get("gait") == "trot" or e.get("motion_error") or e.get("fault"):
+        t = e.get("trot") or {}
+        lines.append(
+            f"Motion: teleop={e.get('teleop_percent')}% fault={e.get('fault')} "
+            f"error={e.get('motion_error')} slowed={t.get('slowed')} waits={t.get('waits')} "
+            f"peak loop/math={t.get('loop_us')}/{t.get('math_us')} us"
+        )
     nd = status.get("nav_debug")
     if isinstance(nd, dict) and nd and (
         status.get("state") == "AUTONOMOUS_SEARCH"

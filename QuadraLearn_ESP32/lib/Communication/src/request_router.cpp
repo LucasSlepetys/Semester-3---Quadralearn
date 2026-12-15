@@ -74,7 +74,7 @@ static cJSON *system_reply(uint32_t id, const char *command)
     {
         cJSON *info = cJSON_AddObjectToObject(o, "info");
         cJSON_AddStringToObject(info, "application", extension ? extension->application : "robot_preparation");
-        cJSON_AddStringToObject(info, "stage", "repeating_crawl");
+        cJSON_AddStringToObject(info, "stage", "crawl_and_trot");
         cJSON_AddBoolToObject(info, "grounded_posture_available", 1);
         cJSON_AddNumberToObject(info, "baud_rate", config->baud_rate);
         cJSON_AddNumberToObject(info, "heartbeat_interval_us", (double)config->heartbeat_interval_us);
@@ -88,6 +88,11 @@ static cJSON *system_reply(uint32_t id, const char *command)
         cJSON_AddItemToObject(info, "read_services", cJSON_CreateStringArray(reads, 5));
         if (locomotion_config)
         {
+            const TrotSettings *t = &locomotion_config->trot;
+            cJSON *trot = cJSON_AddObjectToObject(info, "trot_settings");
+            cJSON_AddNumberToObject(trot, "forward_m_s", t->forward_m_s);
+            cJSON_AddNumberToObject(trot, "yaw_rad_s", t->yaw_rad_s);
+            cJSON_AddNumberToObject(trot, "initial_percent", t->initial_percent);
             const CrawlSettings *c = &locomotion_config->crawl;
             const SupportShiftSettings *support = &locomotion_config->support;
             cJSON *walk = cJSON_AddObjectToObject(info, "crawl_settings");

@@ -13,10 +13,10 @@
 #include <stdint.h>
 #include "robot_types.h"
 
-/** @brief Gait selection. Trot is recognized but unsupported in the first version. R03. */
+/** @brief Gait selection. Selection is locked from Start through completion of Stop. R03. */
 typedef enum {
     GAIT_CRAWL, /**< Initial supported gait. */
-    GAIT_TROT   /**< Deferred; reject rather than silently selecting crawl. */
+    GAIT_TROT   /**< Alternating diagonal pairs with four-foot overlap. */
 } Gait;
 
 /**
@@ -94,6 +94,7 @@ typedef enum {
     LOCO_SUPPORT_MARGIN,        /**< Estimated CoM is outside the required inset support. */
     LOCO_SHIFT_LIMIT,           /**< Horizontal shift exceeds its configured bound. */
     LOCO_TRIAL_BUSY,            /**< Finish or recover the single-leg trial first. */
+    LOCO_TROT_TILT, LOCO_TROT_TRACKING, LOCO_TROT_DURATION,
     LOCO_CODE_COUNT            /**< Number of code slots; not a reported result. */
 } LocoCode;
 
@@ -332,6 +333,8 @@ typedef struct {
     bool planned_posture_valid; /**< False during preparation, after disable or output failure. */
     AttitudeCorrectionStatus attitude; /**< Correction never changes requested_posture. */
     CrawlStatus crawl; /**< Repeating crawl / return progress; planned values. */
+    unsigned trot_slow_frames, trot_wait_frames, trot_peak_loop_us, trot_peak_math_us;
+    uint64_t trot_settle_us;
     Gait gait;                /**< Latest accepted gait selection. */
     MotionCommand requested_motion; /**< Latest accepted forward/yaw pair. */
     MotionCommand applied_motion;   /**< Instantaneous travel-reference rate; excludes support sway, not odometry. */

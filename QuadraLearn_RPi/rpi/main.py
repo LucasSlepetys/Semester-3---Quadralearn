@@ -35,6 +35,7 @@ try:
     from rpi.esp32_comm.esp32_interface import Esp32Interface
     from rpi.navigation import AutonomousNavigator, NavigationConfig
     from rpi.pc_comm import CommandServer, RPiTeleopReceiver, RPiWifiSender
+    from rpi.pc_comm.teleop_receiver import trot_teleop_limits
     from rpi.point_memory.point_cloud_memory import ObstacleMemory
 except ImportError:
     from config import RobotConfig  # pyright: ignore[reportMissingImports]
@@ -67,6 +68,7 @@ except ImportError:
         RPiTeleopReceiver,
         RPiWifiSender,
     )  # pyright: ignore[reportMissingImports]
+    from pc_comm.teleop_receiver import trot_teleop_limits
     from point_memory.point_cloud_memory import (
         ObstacleMemory,
     )  # pyright: ignore[reportMissingImports]
@@ -344,8 +346,11 @@ def run(
         SystemState.MANUAL_GOAL: ManualGoalTask(config=goal_cfg),
         SystemState.SEQUENCE: SequenceTask(manual_goal_config=goal_cfg),
     }
+    teleop_task = None
+    teleop_percent = 100
+    gait_lock = threading.Lock()
     if use_teleop:
-        tasks[SystemState.MANUAL_TELEOP] = ManualTeleopTask(
+        teleop_task = ManualTeleopTask(
             receiver=RPiTeleopReceiver(
                 dataclasses.replace(
                     b.teleop_receiver, port=teleop_port or b.teleop_receiver.port
@@ -353,6 +358,7 @@ def run(
             ),
             config=b.teleop,
         )
+        tasks[SystemState.MANUAL_TELEOP] = teleop_task
 
     coordinator = SystemCoordinator(
         tasks=tasks,
@@ -410,6 +416,12 @@ def run(
                 "prepared": loco.get("prepared"),
                 "floor_confirmed": loco.get("floor_confirmed"),
                 "start_active": loco.get("start_active"),
+                "gait": loco.get("gait"),
+                "teleop_percent": teleop_percent,
+                "trot": loco.get("trot"),
+                "fault": next((p.get("code") for p in (loco.get("problem") or [])
+                               if p.get("severity") == "FAULT"), None),
+                "motion_error": getattr(esp32, "last_motion_error", None),
                 "ready_for_start": loco.get("ready_for_start"),
                 "pwm_state": loco.get("pwm_state"),
                 "last_error": getattr(esp32, "last_error", None) if esp32 else None,
@@ -446,8 +458,43 @@ def run(
     def handle_cmd(
         cmd: str, params: dict[str, Any]
     ) -> tuple[bool, str, str, dict[str, Any]]:
+        nonlocal teleop_percent
         if cmd == "get_status":
             return (True, "OK", "Status", get_status())
+        if cmd == "stop":
+            cmd = "home_stop"
+        if cmd == "select_gait":
+            gait = params.get("gait")
+            if gait not in ("crawl", "trot") or set(params) - {"gait", "percent"}:
+                return (False, "BAD_PARAMS", "Use gait crawl or gait trot [1-100]", get_status())
+            if "percent" in params and (gait != "trot" or type(params["percent"]) is not int
+                                        or not 1 <= params["percent"] <= 100):
+                return (False, "BAD_PARAMS", "Only trot accepts a percentage, 1-100", get_status())
+            if esp32 is None or use_dry:
+                return (False, "NO_ESP32" if esp32 is None else "DRY_RUN",
+                        "No gait command sent", get_status())
+            with gait_lock:
+                if coordinator.state != SystemState.IDLE:
+                    return (False, "TASK_ACTIVE", "Stop the task and send stop first", get_status())
+                limits, pct = b.teleop, 100
+                if gait == "trot":
+                    try:
+                        v, w, pct = trot_teleop_limits(esp32.trot_settings, params.get("percent"))
+                    except ValueError as exc:
+                        return (False, "BAD_TROT_SETTINGS", str(exc), get_status())
+                    limits = dataclasses.replace(b.teleop, max_forward_m_s=v, max_turn_rad_s=w)
+                ok, code = esp32.request_select_gait(gait)
+                if not ok:
+                    return (False, code, f"{code}. Wait for stop to finish before changing gait.", get_status())
+                if teleop_task is not None:
+                    teleop_task.config = limits
+                teleop_percent = pct
+                snapshot = get_status()
+                # The UART acknowledgement is newer than periodic status.
+                snapshot["esp32"]["gait"] = gait
+                return (True, code, f"{gait} selected. WASD {pct}% "
+                        f"({limits.max_forward_m_s:.4f} m/s, {limits.max_turn_rad_s:.4f} rad/s). "
+                        "Start is off.", snapshot)
         if cmd in ("pause", "home_stop", "disable_pwm"):
             if cmd == "disable_pwm" and params.get("confirm_supported") is not True:
                 return (
@@ -505,7 +552,8 @@ def run(
                     )
             return (True, "OK", "Task stopped", get_status())
         if cmd == "start_teleop":
-            return _task_reply(submit_req(TaskRequest.start(SystemState.MANUAL_TELEOP)))
+            with gait_lock:
+                return _task_reply(submit_req(TaskRequest.start(SystemState.MANUAL_TELEOP)))
         if cmd == "start_autonomous":
             av, yc = params.get("avoidance_mode"), params.get("yaw_comp")
             if (av is not None and av not in ("phase1", "phase2")) or (

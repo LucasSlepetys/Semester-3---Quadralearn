@@ -1,6 +1,6 @@
 # AI VALIDATION ONLY: repeating crawl, stop, return and test-adapter checks.
 # No upload, serial connection or physical PWM. Uses installed calibration/geometry.
-param([string]$CppCompiler='C:\msys64\mingw64\bin\g++.exe', [string]$FixturePath='', [string]$SpeedResultsPath='')
+param([string]$CppCompiler='C:\msys64\mingw64\bin\g++.exe', [string]$FixturePath='', [string]$SpeedResultsPath='', [switch]$SkipHistoricalSpeedSweep)
 $ErrorActionPreference='Stop'
 $firmwareRoot=Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $libRoot=Join-Path $firmwareRoot 'lib'
@@ -14,6 +14,7 @@ $sources=@((Join-Path $PSScriptRoot 'ai_crawl_test.cpp'))
 foreach($name in @('Locomotion\src\locomotion.cpp','Locomotion\src\internal\standing_posture.cpp',
     'Locomotion\src\internal\posture_controller.cpp','Locomotion\src\internal\attitude_correction.cpp',
     'Locomotion\src\internal\crawl_plan.cpp','Locomotion\src\internal\crawl_controller.cpp',
+    'Locomotion\src\internal\trot_controller.cpp',
     'Locomotion\src\internal\support_shift.cpp','Locomotion\src\internal\support_step.cpp',
     'Communication\src\communication.cpp','Communication\src\request_router.cpp',
     'Communication\src\internal\locomotion_protocol.cpp','Communication\src\internal\sensor_protocol.cpp',
@@ -24,6 +25,7 @@ foreach($name in @('Locomotion\src\locomotion.cpp','Locomotion\src\internal\stan
     'Configuration\src\installed_endpoints.cpp','Configuration\src\locomotion_settings.cpp',
     'Configuration\src\communication_settings.cpp')) { $sources+=Join-Path $libRoot $name }
 $sources+=Join-Path $jsonRoot 'cJSON.c'
+$sources+=Join-Path $PSScriptRoot 'ai_router_stubs.cpp'
 $sources+=Join-Path $PSScriptRoot 'ai_sensor_snapshot_stubs.cpp'
 $out=Join-Path ([System.IO.Path]::GetTempPath()) ('QuadraLearn-AI-Crawl-'+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $out | Out-Null
@@ -42,6 +44,33 @@ try {
         & $binary 'stop' $phase
         if($LASTEXITCODE -ne 0) { throw "AI crawl stop failed: $phase" }
     }
+    $sources[0]=Join-Path $PSScriptRoot 'ai_trot_test.cpp'
+    $trot=Join-Path $out 'trot.exe'
+    & $CppCompiler '-std=c++11' '-O2' '-Wall' '-Wextra' '-Werror' '-pedantic' @includes @sources '-o' $trot
+    if($LASTEXITCODE -ne 0) { throw 'Trot test build failed.' }
+    foreach($case in @('profile 0.12 0','profile -0.12 0','profile 0 0.18','profile 0 -0.18',
+        'turnpause','turn 0 1','turn 0 -1','turn 1 1','turn 1 -1','turn -1 1','turn -1 -1',
+        'profile 0.12 0.18','profile -0.12 -0.18','profile 0.03 0','profile 0.12 0 20000',
+        'crawl 0.015 0','crawl 0 0.06','pause','reverse','retime','link','gap','ack','unsafe',
+        'tilt','jam','timeout','stress','fullturn','fullreverse')) {
+        $caseArgs=$case.Split(' ')
+        & $trot @caseArgs
+        if($LASTEXITCODE -ne 0) { throw "Trot failed: $case" }
+    }
+    foreach($offset in 0..15) {
+        & $trot 'stop' ($offset*10)
+        if($LASTEXITCODE -ne 0) { throw "Trot stop failed: $offset" }
+    }
+    # Both directions, one STOP per 20 ms frame across the 600 ms turn cycle.
+    foreach($sign in @(-1,1)) {
+        foreach($offset in 0..29) {
+            & $trot 'turnstop' $sign ($offset*10)
+            if($LASTEXITCODE -ne 0) { throw "Trot pivot STOP failed: $sign at $offset" }
+        }
+    }
+    Write-Host "Crawl and trot controller checks passed with the installed endpoints."
+    # The historical speed experiment assumes a specific 160 mm reach envelope.
+    if($SkipHistoricalSpeedSweep) { return }
     $sources[0]=Join-Path $PSScriptRoot 'ai_crawl_speed_test.cpp'
     $speedBinary=Join-Path $out 'crawl_speed.exe'
     & $CppCompiler '-std=c++11' '-Wall' '-Wextra' '-Werror' '-pedantic' @includes @sources '-o' $speedBinary

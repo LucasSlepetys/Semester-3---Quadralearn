@@ -31,7 +31,14 @@ int main(void)
     setup();communication_initialize(115200);request_router_initialize(&ROBOT_COMMUNICATION_SETTINGS,&config);
     const char *names[]={"FL","FR","RL","RR"};
     const char *joints[]={"hip_roll","hip_pitch","knee_pitch"};
-    cJSON *r=read(100,"system","get_info");CHECK(cJSON_GetArraySize(item(item(r,"info"),"read_services"))==3);cJSON_Delete(r);
+    cJSON *r=read(100,"system","get_info");
+    cJSON *info=item(r,"info"),*services=item(info,"read_services");
+    CHECK(cJSON_GetArraySize(services)==5);
+    const char *expected[]={"feedback/get_snapshot","imu/get_snapshot","kinematics/get_foot_positions","odometry/get_snapshot","luna/get_snapshot"};
+    for (int i=0;i<5;i++) CHECK(strcmp(cJSON_GetArrayItem(services,i)->valuestring,expected[i])==0);
+    CHECK(item(item(info,"trot_settings"),"forward_m_s")->valuedouble==config.trot.forward_m_s);
+    CHECK(item(item(info,"trot_settings"),"yaw_rad_s")->valuedouble==config.trot.yaw_rad_s);
+    sized(r);cJSON_Delete(r);
     r=read(101,"feedback","get_snapshot");cJSON *data=item(r,"data");
     CHECK(feedback_reads==1 && imu_reads==0);text_is(data,"frame","mathematical_joint");
     cJSON *all=item(data,"joint");CHECK(cJSON_GetArraySize(all)==4);
@@ -83,7 +90,8 @@ int main(void)
     expect(wire(112,"kinematics","get_foot_positions","{\"max_age_us\":1.5}"),"COMM_BAD_PARAMS",0);
     expect(wire(113,"kinematics","get_foot_positions","{\"max_age_us\":250000,\"leg\":\"XX\"}"),"COMM_BAD_PARAMS",0);
     expect(wire(114,"kinematics","get_foot_positions","{\"max_age_us\":250000,\"other\":1}"),"COMM_BAD_PARAMS",0);
-    expect(wire(115,"luna","get_snapshot"),"COMM_UNKNOWN_MODULE",0);
+    expect(wire(115,"unknown","get_snapshot"),"COMM_UNKNOWN_MODULE",0);
+    expect(wire(116,"luna","unknown"),"COMM_UNKNOWN_COMMAND",0);
     CHECK(state().state==STATE_DISABLED && instructions==0 && instruction.action==OUTPUT_NO_CHANGE);
     printf("AI sensor protocol: %d checks passed; no physical hardware used.\n",checks);
     return 0;

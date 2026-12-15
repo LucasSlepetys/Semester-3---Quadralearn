@@ -13,6 +13,10 @@
 
 #include "locomotion.h"
 #include "locomotion_trial.h"
+#include "luna_service.h"
+#include "odometry_service.h"
+int luna_service_initialize(const LunaSettings *) { return 1; }
+void luna_service_update(const ImuSnapshot *,const LocomotionStatus *,uint64_t) {}
 #include "request_router.h"
 #include "forward_kinematics.h"
 #include "internal/standing_posture.h"
@@ -26,6 +30,7 @@ void imu_get_snapshot(ImuSnapshot *out)
     memset(out,0,sizeof(*out));
     out->roll.quality=out->pitch.quality=out->gyro.quality=MEASUREMENT_VALID;
     out->roll.sampled_at_us=out->pitch.sampled_at_us=out->gyro.sampled_at_us=imu_stale_stamp ? imu_stale_stamp : ai_now_us;
+    out->yaw=out->roll;
     out->reference_epoch=1;
 }
 
@@ -47,6 +52,24 @@ static void run_robot(uint64_t duration,int heartbeat=1)
         if(heartbeat && ai_now_us-heartbeat_at>=250000 && Serial.input.empty()) {
             enqueue("system","heartbeat");heartbeat_at=ai_now_us;
         }
+#ifdef AI_TROT_RUNTIME
+        // Model the servos following their targets with a 40 ms lag.
+        if (ai_now_us % 2000 == 0) {
+            ServoOutputReport out=bench_output();
+            for (int n=0;n<12;n++) if (out.commanded[n/3][n%3].available) {
+                double a=out.commanded[n/3][n%3].servo_angle_deg;
+                const ServoJointConfiguration &c=bench_installed.joint[n/3][n%3];
+                for (unsigned i=1;i<c.feedback.point_count;i++) {
+                    const ServoCalibrationPoint &lo=c.feedback.points[i-1],&hi=c.feedback.points[i];
+                    if (a<lo.servo_angle_deg || a>hi.servo_angle_deg) continue;
+                    double f=(a-lo.servo_angle_deg)/(hi.servo_angle_deg-lo.servo_angle_deg);
+                    double goal=lo.feedback_V+f*(hi.feedback_V-lo.feedback_V)-c.temporary_offsets.feedback_V;
+                    voltage[n]+=0.05*(goal-voltage[n]);
+                    break;
+                }
+            }
+        }
+#endif
         loop();advance(100);
     }
 }
@@ -72,10 +95,15 @@ int main(void)
     CHECK(bench_output().progress==OUTPUT_COMPLETED);
     for(int n=0;n<12;n++) CHECK(attached[n]);
     //An ADC failure after capture cannot cancel the trajectory or turn PWM off.
-    double original_voltage=voltage[1];voltage[1]=NAN;
+    double original_voltage=voltage[1];
+#ifndef AI_TROT_RUNTIME
+    voltage[1]=NAN;
+#endif
     for(int n=0;n<300 && normal_state().state==STATE_PREPARING;n++) run_robot(100000);
     CHECK(normal_state().state==STATE_WAITING_FOR_FLOOR);
+#ifndef AI_TROT_RUNTIME
     CHECK(normal_state().problem[LOCO_FEEDBACK_INVALID].active);
+#endif
     JointAngles destination;
     CHECK(standing_calculate_targets(&test_settings,&test_settings.initial_posture,&destination).accepted);
     for(int n=0;n<12;n++) {
@@ -84,6 +112,38 @@ int main(void)
     }
     enqueue("locomotion","confirm_on_floor");run_robot(20000);
     CHECK(normal_state().state==STATE_STANDING && normal_state().ready_for_start);
+#ifdef AI_TROT_RUNTIME
+    Serial.clock_us=&ai_now_us;
+    enqueue("locomotion","select_gait","{\"gait\":\"trot\"}");
+    run_robot(400000);
+    CHECK(normal_state().gait==GAIT_TROT && !normal_state().start_active);
+    enqueue("locomotion","start");run_robot(400000);
+    enqueue("locomotion","set_motion","{\"forward_m_s\":0.120,\"yaw_rate_rad_s\":0}");
+    unsigned lost=0,good=0;
+    for (int i=0;i<320;i++) {
+        run_robot(20000);
+        OdometrySnapshot o={};
+        odometry_service_get_snapshot(&o);
+        if (o.status==ODOM_SVC_INSUFFICIENT_STANCE_LEGS) ++lost;
+        if (o.status==ODOM_SVC_OK) ++good;
+        CHECK(normal_state().start_active && normal_state().state!=STATE_FAULT_HOLD);
+    }
+    printf("Trot UART / simulated PWM: %u pairs, %u good odometry samples, %u insufficient.\n",
+           normal_state().crawl.step_count,good,lost);
+    CHECK(normal_state().crawl.step_count>=18 && good>270 && !lost);
+    enqueue("locomotion","set_motion","{\"forward_m_s\":0,\"yaw_rate_rad_s\":0}");
+    run_robot(900000);
+    CHECK(normal_state().start_active && normal_state().crawl.all_feet_down);
+    enqueue("locomotion","select_gait","{\"gait\":\"crawl\"}");run_robot(500000);
+    CHECK(normal_state().gait==GAIT_TROT);
+    enqueue("locomotion","stop");run_robot(7000000);
+    CHECK(normal_state().command[CMD_STOP].latest.result==OP_COMPLETED);
+    enqueue("locomotion","select_gait","{\"gait\":\"crawl\"}");run_robot(500000);
+    CHECK(!normal_state().start_active && normal_state().gait==GAIT_CRAWL);
+    CHECK(!clipped);
+    normal_disable();
+    return 0;
+#endif
 #ifdef QUADRALEARN_CRAWL_TEST
     //Exercise the exact application hook at real UART throughput with fake PWM.
     Serial.clock_us=&ai_now_us;

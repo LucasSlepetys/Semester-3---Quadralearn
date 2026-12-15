@@ -253,8 +253,13 @@ void odometry_service_update(const JointFeedbackSnapshot *feedback,
                   walking->leg[l].transition_count != g_svc.last_leg_transition[l]) &&
                  g_svc.touchdown_settle_until_us[l] == 0ULL)
         {
+            // Keep one anchored tick before the opposite diagonal lifts.
+            // The crawl's normal 120 ms filter would outlast the trot overlap.
+            uint64_t settle = ODOM_TOUCHDOWN_SETTLE_US;
+            if (walking->gait == GAIT_TROT && walking->trot_settle_us && walking->trot_settle_us < settle)
+                settle = walking->trot_settle_us;
             g_svc.touchdown_settle_until_us[l] =
-                (stance_count == LEG_COUNT) ? (now_us + ODOM_TOUCHDOWN_SETTLE_US) : 0ULL;
+                (stance_count == LEG_COUNT) ? (now_us + settle) : 0ULL;
         }
     }
 
@@ -299,7 +304,7 @@ OdometryResetResult odometry_service_reset(uint64_t now_us)
     }
     JointFeedbackSnapshot feedback;
     ImuSnapshot imu;
-    LocomotionStatus walking;
+    static LocomotionStatus walking; // large snapshot, keep off the Arduino loop stack
     servo_feedback_get_snapshot(&feedback);
     imu_get_snapshot(&imu);
     locomotion_get_status(&walking);

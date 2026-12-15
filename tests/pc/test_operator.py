@@ -52,7 +52,10 @@ class TestPCOperatorAndMain(unittest.TestCase):
             ("floor", ("confirm_on_floor", {})),
             ("start", ("start", {})),
             ("pause", ("pause", {})),
-            ("stop", ("pause", {})),
+            ("stop", ("home_stop", {})),
+            ("gait crawl", ("select_gait", {"gait": "crawl"})),
+            ("gait TROT", ("select_gait", {"gait": "trot"})),
+            ("gait trot 25", ("select_gait", {"gait": "trot", "percent": 25})),
             ("home", ("home_stop", {})),
             ("disable_pwm", ("disable_pwm", {})),
             ("odom_reset", ("odom_reset", {})),
@@ -63,6 +66,9 @@ class TestPCOperatorAndMain(unittest.TestCase):
         ):
             self.assertEqual(parse_command(line), expected)
 
+        for bad in ("gait", "gait walk", "gait trot 0", "gait trot 101", "gait crawl 25"):
+            with self.assertRaises(ValueError):
+                parse_command(bad)
         cmd, params = parse_command("goal dist=0.5 deg=90 time=10 odom=on") or ("", {})
         self.assertEqual(cmd, "start_manual_goal")
         self.assertAlmostEqual(params["distance_m"], 0.5)

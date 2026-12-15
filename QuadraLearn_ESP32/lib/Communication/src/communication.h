@@ -38,7 +38,7 @@ int communication_can_send(void);
  * version = 1; module = "locomotion" for this service.
  * Commands: set_posture, select_gait, set_motion, prepare, confirm_on_floor,
  *           start, stop, disable_pwm, get_status.
- * Posture params: height_m, roll_rad, pitch_rad. Gait: gait = "crawl" initially.
+ * Posture params: height_m, roll_rad, pitch_rad. Gait: gait = "crawl" or "trot".
  * Motion params: forward_m_s, yaw_rate_rad_s. Other commands use params = {}.
  * now_us is added from the ESP32 clock, not received as a movement parameter.
  *

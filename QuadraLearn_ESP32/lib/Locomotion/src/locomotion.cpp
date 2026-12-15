@@ -11,6 +11,7 @@
 #include "internal/attitude_correction.h"
 #include "internal/support_step.h"
 #include "internal/crawl_controller.h"
+#include "internal/trot_controller.h"
 #include "coordinate_transform.h"
 #include <math.h>
 #include <string.h>
@@ -45,6 +46,17 @@ static int trial_checking, trial_output_pending, trial_has_pose;
 static CrawlController crawl, crawl_candidate;
 static int crawl_output_pending, crawl_request_pending, crawl_fault_stop;
 
+static TrotController trot;
+static bool trot_output_pending, gait_locked;
+static uint64_t trot_since_us, tracking_bad_since[LEG_COUNT][JOINT_COUNT];
+static LocoCode trot_guard;
+
+static void reset_trot(void)
+{
+    trot_reset(&trot);
+    trot_output_pending=false; trot_since_us=0; trot_guard=LOCO_OK;
+    memset(tracking_bad_since,0,sizeof(tracking_bad_since));
+}
 static int crawl_state(void)
 {
     return status.state==STATE_WALKING || status.state==STATE_PAUSING
@@ -52,6 +64,12 @@ static int crawl_state(void)
         || (status.state==STATE_STANDING && status.start_active);
 }
 static int crawl_driving(void) { return crawl_state() && !posture.active && !posture_goal_pending; }
+// Explicit home returns reuse the checked single-leg crawl only after both feet land.
+static bool trot_driving(void)
+{
+    return status.gait==GAIT_TROT && crawl_driving() && !crawl.stopping &&
+        !crawl.stop_complete && !crawl_fault_stop;
+}
 static int grounded_state(void)
 { return status.state==STATE_STANDING || status.state==STATE_SUPPORT_TEST || crawl_state(); }
 static int trial_locked(void) { return trial.busy || trial.paused; }
@@ -138,6 +156,8 @@ static void refresh_flags(void)
         v->returning_nominal=crawl.stopping;v->all_feet_down=crawl.pose.support_mask==15;
         v->swing_leg=LEG_NONE;
         for(int l=0;l<LEG_COUNT;l++) if(!(crawl.pose.support_mask&(1u<<l))) v->swing_leg=(LegId)l;
+        bool diagonal=status.gait==GAIT_TROT && (crawl.pose.support_mask==6 || crawl.pose.support_mask==9);
+        if (diagonal) v->swing_leg=LEG_NONE; // use both per-leg phase flags
         v->cycle_count=crawl.cycle_count;v->step_count=crawl.step_count;v->heading_rad=posture.heading_rad;
         memcpy(v->reference_xy_W_m,crawl.pose.reference_xy_W_m,sizeof(v->reference_xy_W_m));
         memcpy(v->foot_bottom_W_m,posture.foot_bottom_W_m,sizeof(v->foot_bottom_W_m));
@@ -147,8 +167,9 @@ static void refresh_flags(void)
         }
         v->body_origin_W_m[2]=posture.current.height_m;
         double R_WB[3][3];
+        v->predicted_margin_m=NAN;
         if(body_rotation_matrix(posture.heading_rad,status.planned_posture.pitch_rad,status.planned_posture.roll_rad,R_WB)==KINEMATICS_OK
-            && support_com(config,v->body_origin_W_m,R_WB,v->estimated_com_W_m)==LOCO_OK)
+            && support_com(config,v->body_origin_W_m,R_WB,v->estimated_com_W_m)==LOCO_OK && !diagonal)
             support_margin(v->foot_bottom_W_m,crawl.pose.support_mask,v->estimated_com_W_m,&v->predicted_margin_m);
         v->joint_headroom_rad=INFINITY;
         for(int l=0;l<LEG_COUNT;l++) for(int j=0;j<JOINT_COUNT;j++) if(output_cache.commanded[l][j].available) {
@@ -188,6 +209,7 @@ static void fault(LocoCode code, uint64_t now_us, int leg=-1, int joint=-1)
         finish(CMD_SET_POSTURE,OP_FAILED,code);
     if (status.command[CMD_STOP].latest.result==OP_IN_PROGRESS) finish(CMD_STOP,OP_FAILED,code);
     status.start_active=false;status.applied_motion={0,0};
+    reset_trot();
     crawl.active=crawl.checking=false;crawl_output_pending=crawl_request_pending=0;
     posture_controller_hold(&posture);
     attitude_correction_hold(&attitude,now_us);
@@ -356,6 +378,7 @@ RequestResult locomotion_prepare(const RequestContext *request)
     if (r.accepted) r = standing_calculate_targets(config,&status.requested_posture,&q_g);
     r.request_id = request->request_id;
     if (!r.accepted) return r;
+    reset_trot();gait_locked=false;
     captured = q_s; destination = q_g; captured_valid = 1;
     memset(&posture,0,sizeof(posture));
     trial_has_pose=0;trial.paused=trial.busy=false;trial.phase=SUPPORT_IDLE;
@@ -407,6 +430,7 @@ RequestResult locomotion_disable_pwm(const RequestContext *request)
     if (status.command[CMD_SET_POSTURE].latest.result==OP_IN_PROGRESS)
         finish(CMD_SET_POSTURE,OP_INTERRUPTED,LOCO_OK);
     if(status.command[CMD_STOP].latest.result==OP_IN_PROGRESS) finish(CMD_STOP,OP_INTERRUPTED,LOCO_OK);
+    reset_trot();gait_locked=false;
     status.start_active=false;status.applied_motion={0,0};status.crawl.valid=false;
     crawl.active=crawl.checking=crawl.stopping=false;crawl_output_pending=crawl_request_pending=crawl_fault_stop=0;
     posture_controller_hold(&posture);
@@ -426,10 +450,25 @@ RequestResult locomotion_disable_pwm(const RequestContext *request)
 RequestResult locomotion_select_gait(const RequestContext *request, Gait gait)
 {
     LocoCode code=request_check(request);if(code!=LOCO_OK) return reply(request,code);
-    if(gait!=GAIT_CRAWL) return reply(request,LOCO_UNSUPPORTED_GAIT);
+    if(gait!=GAIT_CRAWL && gait!=GAIT_TROT) return reply(request,LOCO_UNSUPPORTED_GAIT);
     if(status.state==STATE_STOPPING || status.state==STATE_FAULT_STOPPING) return reply(request,LOCO_STOPPING);
-    if(status.start_active || (status.state!=STATE_STANDING && status.state!=STATE_DISABLED)) return reply(request,LOCO_NOT_ALLOWED);
+    if(gait_locked || status.start_active || (status.state!=STATE_STANDING &&
+        status.state!=STATE_DISABLED && status.state!=STATE_WAITING_FOR_FLOOR))
+        return reply(request,LOCO_NOT_ALLOWED);
+    if(posture.active || posture_goal_pending) return reply(request,LOCO_POSTURE_BUSY);
+    if(status.state==STATE_STANDING && !crawl_controller_at_nominal(&crawl,config))
+        return reply(request,LOCO_NOT_ALLOWED);
     if(trial_locked()) return reply(request,LOCO_TRIAL_BUSY);
+    MotionCommand zero={0,0};
+    if (gait==GAIT_TROT) {
+        RequestResult check=trot_motion_check(config,&zero);
+        if (!check.accepted) return reply(request,check.code);
+    }
+    reset_trot();
+    status.trot_slow_frames=status.trot_wait_frames=status.trot_peak_loop_us=status.trot_peak_math_us=0;
+    status.trot_settle_us=gait==GAIT_TROT ? (config->trot.overlap_frames-1)*config->control_period_us : 0;
+    // Never replay an old gait's speed or an earlier operator's held key.
+    status.requested_motion=zero;status.motion_request_valid=false;status.motion_request_id=0;
     status.gait=gait;begin(CMD_SELECT_GAIT,request,STAGE_STORED);finish(CMD_SELECT_GAIT,OP_COMPLETED,LOCO_OK);
     return reply(request,LOCO_OK,1);
 }
@@ -462,9 +501,10 @@ static RequestResult admit_motion(const MotionCommand *motion)
 RequestResult locomotion_set_motion(const RequestContext *request, const MotionCommand *motion)
 {
     LocoCode code=request_check(request);if(code!=LOCO_OK) return reply(request,code);
-    RequestResult r=crawl_motion_check(config,motion);r.request_id=request->request_id;
+    RequestResult r=status.gait==GAIT_TROT ? trot_motion_check(config,motion) : crawl_motion_check(config,motion);
+    r.request_id=request->request_id;
     if(!r.accepted) return r;
-    if(status.start_active && (motion->forward_m_s!=0 || motion->yaw_rate_rad_s!=0)) {
+    if(status.gait==GAIT_CRAWL && status.start_active && (motion->forward_m_s!=0 || motion->yaw_rate_rad_s!=0)) {
         r=admit_motion(motion);r.request_id=request->request_id;
         if(!r.accepted) return r;
     }
@@ -483,9 +523,15 @@ RequestResult locomotion_start(const RequestContext *request)
     if(status.start_active) return reply(request,LOCO_ALREADY_ACTIVE,1);
     refresh_flags();if(!status.ready_for_start) return reply(request,LOCO_NOT_READY);
     if(status.requested_motion.forward_m_s!=0 || status.requested_motion.yaw_rate_rad_s!=0) {
-        RequestResult r=admit_motion(&status.requested_motion);r.request_id=request->request_id;
+        RequestResult r=status.gait==GAIT_TROT ? trot_motion_check(config,&status.requested_motion)
+            : admit_motion(&status.requested_motion);
+        r.request_id=request->request_id;
         if(!r.accepted) return r;
     }
+    if (status.gait==GAIT_TROT && (fabs(imu_cache.roll.value_rad-posture.current.roll_rad)>config->trot.tilt_rad ||
+        fabs(imu_cache.pitch.value_rad-posture.current.pitch_rad)>config->trot.tilt_rad))
+        return reply(request,LOCO_TROT_TILT);
+    gait_locked=true;
     status.start_active=true;crawl.stop_complete=false;crawl_fault_stop=0;trial_has_pose=0;
     begin(CMD_START,request,STAGE_FINISHED);finish(CMD_START,OP_COMPLETED,LOCO_OK);
     refresh_flags();return reply(request,LOCO_OK,1);
@@ -506,10 +552,17 @@ RequestResult locomotion_stop(const RequestContext *request)
         if(code!=LOCO_OK) return reply(request,code);
     }
     int recover=status.state==STATE_FAULT_HOLD;
+    // Do not start a new home sequence on a still-tipped robot.
+    if (recover && status.gait==GAIT_TROT &&
+        (fabs(imu_cache.roll.value_rad-posture.current.roll_rad)>config->trot.tilt_rad ||
+         fabs(imu_cache.pitch.value_rad-posture.current.pitch_rad)>config->trot.tilt_rad))
+        return reply(request,LOCO_TROT_TILT);
     status.start_active=false;status.applied_motion={0,0};trial_has_pose=0;crawl_fault_stop=0;
+    status.requested_motion={0,0};status.motion_request_valid=false;status.motion_request_id=0;
     begin(CMD_STOP,request,STAGE_LANDING);
     if(!recover && !waiting_output && !posture.active && !posture_goal_pending
-        && !crawl.active && !crawl.checking && crawl_controller_at_nominal(&crawl,config)) {
+        && !crawl.active && !crawl.checking && !crawl.stopping && crawl_controller_at_nominal(&crawl,config)) {
+        reset_trot();gait_locked=false;crawl_request_pending=0;status.state=STATE_STANDING;
         finish(CMD_STOP,OP_COMPLETED,LOCO_ALREADY_STOPPED);refresh_flags();return reply(request,LOCO_ALREADY_STOPPED,1);
     }
     if(recover) {
@@ -725,9 +778,124 @@ static void crawl_failed(RequestResult r,uint64_t now_us)
     crawl_fault_stop=1;status.state=STATE_FAULT_STOPPING;
     status.problem[r.code].response=RESPONSE_LANDING_TO_HOLD;
 }
+// No proportional servo nudges. A persistent tracking discrepancy, a tilted
+// body or a long uninterrupted run ends the attempt and requires operator action.
+static RequestResult trot_watch(uint64_t now)
+{
+    const TrotSettings &t=config->trot;
+    if (fabs(imu_cache.roll.value_rad-posture.current.roll_rad)>t.tilt_rad ||
+        fabs(imu_cache.pitch.value_rad-posture.current.pitch_rad)>t.tilt_rad)
+        return reply(NULL,LOCO_TROT_TILT);
+    if (!trot_since_us) trot_since_us=now;
+    if (now-trot_since_us>=t.max_run_us) return reply(NULL,LOCO_TROT_DURATION);
+    for (int l=0;l<LEG_COUNT;l++) for (int j=0;j<JOINT_COUNT;j++) {
+        const AngleMeasurement &a=feedback_cache.joint[l][j];
+        const ServoAppliedTarget &cmd=output_cache.commanded[l][j];
+        uint64_t &since=tracking_bad_since[l][j];
+        bool valid=a.quality==MEASUREMENT_VALID && isfinite(a.value_rad) &&
+            a.sampled_at_us<=now && now-a.sampled_at_us<=config->initial_feedback_max_age_us;
+        if (valid && cmd.available && fabs(a.value_rad-cmd.q_rad)<=t.tracking_error_rad) {
+            since=0; continue;
+        }
+        if (!since) since=now;
+        if (now-since>=t.tracking_timeout_us) {
+            RequestResult r=reply(NULL,LOCO_TROT_TRACKING);
+            r.leg=(LegId)l; r.joint=(JointId)j;
+            return r;
+        }
+    }
+    return reply(NULL,LOCO_OK,1);
+}
+
+static void service_diagonal(uint64_t now)
+{
+    if (crawl_request_pending==3) reset_trot(); // controlled recovery from held targets
+    crawl_request_pending=0;
+    bool home=status.state==STATE_STOPPING;
+    bool zero=status.requested_motion.forward_m_s==0 && status.requested_motion.yaw_rate_rad_s==0;
+    bool brake=home || status.state==STATE_PAUSING || zero || trot_guard!=LOCO_OK;
+    if (!brake || (trot.running && !home && trot_guard==LOCO_OK)) {
+        RequestResult safe=trot_watch(now);
+        if (!safe.accepted) {
+            // Discard the airborne horizontal plan. Only descend vertically, then latch.
+            fault(safe.code,now,safe.leg,safe.joint);
+            trot_guard=safe.code;
+            status.state=STATE_FAULT_STOPPING;status.problem[safe.code].response=RESPONSE_LANDING_TO_HOLD;
+            status.requested_motion={0,0};brake=true;
+        }
+    }
+    RequestResult r=trot_service(&trot,config,&crawl.pose,&posture.targets,&posture.current,
+        &status.requested_motion,brake);
+    if (!r.accepted) {fault(r.code,now,r.leg,r.joint);return;}
+    if (trot.running || trot.preview) {
+        if (!trot.running) crawl.phase=CRAWL_CHECKING;
+        if (!brake) status.state=STATE_WALKING;
+        return;
+    }
+    // Both feet landed and the target batch has been acknowledged.
+    crawl.applied_motion=status.applied_motion={0,0};
+    crawl.phase=CRAWL_IDLE;
+    trot_since_us=0;
+    memset(tracking_bad_since,0,sizeof(tracking_bad_since));
+    if (trot_guard!=LOCO_OK) {
+        status.problem[trot_guard].response=RESPONSE_HOLDING_TARGETS;
+        status.state=STATE_FAULT_HOLD;
+    } else if (home) {
+        reset_trot();
+        status.command[CMD_STOP].latest.stage=STAGE_RETURNING_FEET;
+        crawl_controller_stop(&crawl,true);
+    } else status.state=STATE_STANDING;
+}
+
+static RequestResult diagonal_candidate(uint64_t now,double dt,JointAngles *q)
+{
+    posture_candidate=posture;attitude_candidate=attitude;
+    posture_candidate.updated_at_us=attitude_candidate.updated_at_us=now;
+    corrected_candidate=posture.current;
+    crawl_candidate=crawl;
+    crawl_candidate.applied_motion={0,0};
+    *q=posture.targets;
+    if (trot.running) {
+        CrawlPose &p=crawl_candidate.pose;
+        const TrotBlock &b=trot.bank[trot.live];
+        trot_sample(&trot,&p,q,&crawl_candidate.phase);
+        if (b.ticks>b.total) ++status.trot_slow_frames;
+        if (trot.tick+1==b.ticks && !b.landing) {
+            ++crawl_candidate.step_count;
+            if (b.diagonal==1) ++crawl_candidate.cycle_count;
+        }
+        memcpy(posture_candidate.body_xy_W_m,p.body_xy_W_m,sizeof(p.body_xy_W_m));
+        memcpy(posture_candidate.foot_bottom_W_m,p.foot_bottom_W_m,sizeof(p.foot_bottom_W_m));
+        posture_candidate.heading_rad=p.heading_rad;
+        posture_candidate.targets=*q;
+        double dx=p.reference_xy_W_m[0]-crawl.pose.reference_xy_W_m[0];
+        double dy=p.reference_xy_W_m[1]-crawl.pose.reference_xy_W_m[1];
+        double psi=0.5*(p.heading_rad+crawl.pose.heading_rad);
+        crawl_candidate.applied_motion={(dx*cos(psi)+dy*sin(psi))/dt,(p.heading_rad-crawl.pose.heading_rad)/dt};
+    } else if (trot.preview) ++status.trot_wait_frames;
+    // The preview already solved IK. Check the actual batch against acknowledged
+    // output and mapping once more, including any rate-stretched intermediate.
+    double bound=fmin(config->trot.joint_rate_rad_s,config->max_joint_speed_rad_s)*dt;
+    for (int l=0;l<LEG_COUNT;l++) for (int j=0;j<JOINT_COUNT;j++) {
+        const ServoAppliedTarget &cmd=output_cache.commanded[l][j];
+        if (!cmd.available || !isfinite(cmd.q_rad)) return reply(NULL,LOCO_OUTPUT_ERROR);
+        if (fabs(q->q_rad[l][j]-cmd.q_rad)>bound+1e-10) return reply(NULL,LOCO_RATE_LIMIT);
+    }
+    return standing_check_targets(config,q);
+}
+
 static void crawl_service(uint64_t now_us)
 {
     if(!crawl_driving()) return;
+    if(trot_driving()) {
+        // refresh_flags() already ran after the last output acknowledgement.
+        // Recompute expensive geometry only when a visible phase or state changed.
+        const LocoState before=status.state;
+        const CrawlPhase phase=crawl.phase;
+        service_diagonal(now_us);
+        if (before!=status.state || phase!=crawl.phase || crawl.stopping) refresh_flags();
+        return;
+    }
     if(crawl_request_pending) {
         int command=crawl_request_pending;crawl_request_pending=0;
         if(command==3) crawl_controller_recover(&crawl,config,&posture.current,attitude.correction);
@@ -737,7 +905,10 @@ static void crawl_service(uint64_t now_us)
         crawl.stop_complete=false;
         status.state=crawl_fault_stop ? STATE_FAULT_HOLD : STATE_STANDING;
         status.applied_motion={0,0};
-        if(status.command[CMD_STOP].latest.result==OP_IN_PROGRESS) finish(CMD_STOP,OP_COMPLETED,LOCO_OK);
+        if(status.command[CMD_STOP].latest.result==OP_IN_PROGRESS) {
+            finish(CMD_STOP,OP_COMPLETED,LOCO_OK);
+            gait_locked=false;reset_trot();
+        }
         if(crawl_fault_stop) for(int c=0;c<LOCO_CODE_COUNT;c++) if(status.problem[c].active)
             status.problem[c].response=RESPONSE_HOLDING_TARGETS;
         refresh_flags();return;
@@ -759,6 +930,7 @@ static RequestResult grounded_candidate(uint64_t now_us, JointAngles *out)
     double dt=(now_us-posture.updated_at_us)*1e-6, scale=1;
     RequestResult r={}; r.code=LOCO_TIMING_ERROR; r.leg=LEG_NONE; r.joint=JOINT_NONE;
     if (now_us<=posture.updated_at_us || now_us-posture.updated_at_us>config->max_update_gap_us) return r;
+    if (trot_driving()) return diagonal_candidate(now_us,dt,out);
     for (int n=0; n<12; n++) {
         posture_candidate=posture; attitude_candidate=attitude;
         JointAngles q;
@@ -840,6 +1012,7 @@ void locomotion_update(uint64_t now_us, const JointFeedbackSnapshot *feedback,
         posture = posture_candidate; attitude=attitude_candidate; posture_output_pending = waiting_output = 0;
         status.planned_posture = corrected_candidate; status.planned_posture_valid = true;
         if(crawl_output_pending) {
+            if (trot_output_pending) { trot_commit(&trot);trot_output_pending=false; }
             crawl=crawl_candidate;crawl_output_pending=0;status.applied_motion=crawl.applied_motion;
             crawl_boundary_committed=crawl.phase==CRAWL_BOUNDARY && !crawl.active;
         } else if(crawl.valid) crawl_controller_sync(&crawl,posture.body_xy_W_m,posture.heading_rad,posture.foot_bottom_W_m);
@@ -925,12 +1098,13 @@ void locomotion_update(uint64_t now_us, const JointFeedbackSnapshot *feedback,
         JointAngles q;
         RequestResult r = grounded_candidate(now_us,&q);
         if (!r.accepted) {
-            if(crawl_driving()) crawl_failed(r,now_us);else fault(r.code,now_us,r.leg,r.joint);
+            if(crawl_driving() && !trot_driving()) crawl_failed(r,now_us);else fault(r.code,now_us,r.leg,r.joint);
             if (trial.paused) { trial.last_result=r;trial.last_result.request_id=trial.request_id; }
             return;
         }
         issue(OUTPUT_SET_TARGETS,&q,now_us,out_instruction);
         crawl_output_pending=crawl_driving();
+        trot_output_pending=trot_driving() && trot.running;
         trial_output_pending=status.state==STATE_SUPPORT_TEST;
         posture_output_pending = 1; last_target_us = now_us;
         return;
@@ -951,4 +1125,11 @@ void locomotion_update(uint64_t now_us, const JointFeedbackSnapshot *feedback,
 }
 
 //Return a copy; this does not read sensors, progress preparation or clear faults.
+void locomotion_record_timing(uint32_t loop_us,uint32_t math_us)
+{
+    if (status.gait!=GAIT_TROT || !status.start_active) return;
+    if (loop_us>status.trot_peak_loop_us) status.trot_peak_loop_us=loop_us;
+    if (math_us>status.trot_peak_math_us) status.trot_peak_math_us=math_us;
+}
+
 void locomotion_get_status(LocomotionStatus *out_status) { if (out_status) *out_status = status; }

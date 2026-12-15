@@ -566,6 +566,21 @@ class Esp32Interface:
         )
         return (pending.accepted, pending.code)
 
+    @property
+    def trot_settings(self) -> dict[str, Any]:
+        """Read the limits learned by RobotClient.connect from system/get_info."""
+        settings = getattr(self._client, "info", {}).get("trot_settings")
+        return dict(settings) if isinstance(settings, dict) else {}
+
+    def request_select_gait(self, gait: str, timeout_s: float = 2.0) -> tuple[bool, str]:
+        """Queue one acknowledged command. The firmware owns the Start/Stop lock."""
+        if gait not in ("crawl", "trot"):
+            return False, "BAD_GAIT"
+        pending = self._send_command(
+            "locomotion", "select_gait", {"gait": gait}, timeout_s=timeout_s
+        )
+        return pending.accepted, pending.code
+
     def request_start(self, timeout_s: float = 2.0) -> tuple[bool, str]:
         """Enable walking with the latest motion request (requires floor confirmed)."""
         pending = self._send_command("locomotion", "start", {}, timeout_s=timeout_s)
@@ -747,6 +762,11 @@ class Esp32Interface:
             code = str(reply.get("code", "UNKNOWN"))
             req_id = reply.get("id")
 
+            if accepted and cmd.module == "locomotion" and cmd.command == "select_gait":
+                with self._lock:
+                    self._pending_motion = None
+                    self._last_sent_motion = None
+                    self._last_motion_error = None
             if accepted and cmd.module == "odometry" and cmd.command == "reset":
                 data = reply.get("data")
                 if isinstance(data, dict):

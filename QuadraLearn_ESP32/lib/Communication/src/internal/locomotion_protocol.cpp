@@ -22,7 +22,8 @@ const char *locomotion_protocol_code_name(LocoCode code)
         "LOCO_BLOCKING_FAULT","LOCO_FEEDBACK_INVALID","LOCO_FEEDBACK_STALE","LOCO_IMU_INVALID",
         "LOCO_IMU_STALE","LOCO_UNREACHABLE_TARGET","LOCO_JOINT_LIMIT","LOCO_RATE_LIMIT",
         "LOCO_OUTPUT_ERROR","LOCO_TIMING_ERROR","LOCO_CONTROL_LINK_LOST","LOCO_STAGE_UNAVAILABLE",
-        "LOCO_SUPPORT_GEOMETRY","LOCO_SUPPORT_MARGIN","LOCO_SHIFT_LIMIT","LOCO_TRIAL_BUSY"
+        "LOCO_SUPPORT_GEOMETRY","LOCO_SUPPORT_MARGIN","LOCO_SHIFT_LIMIT","LOCO_TRIAL_BUSY",
+        "LOCO_TROT_TILT","LOCO_TROT_TRACKING","LOCO_TROT_DURATION"
     };
     static_assert(sizeof(names)/sizeof(names[0])==LOCO_CODE_COUNT,"Update wire code names");
     return safe_name(code,names,LOCO_CODE_COUNT);
@@ -209,6 +210,13 @@ cJSON *locomotion_protocol_write_status(void)
     number(planned,"pitch_rad",s.planned_posture.pitch_rad);
     write_attitude(o,&s.attitude);
     write_crawl(o,&s.crawl);
+    if (s.gait==GAIT_TROT) {
+        cJSON *t=cJSON_AddObjectToObject(o,"trot");
+        number(t,"slowed",s.trot_slow_frames);
+        number(t,"waits",s.trot_wait_frames);
+        number(t,"loop_us",s.trot_peak_loop_us);
+        number(t,"math_us",s.trot_peak_math_us);
+    }
     cJSON_AddStringToObject(o,"gait",s.gait==GAIT_TROT ? "trot" : "crawl");
     cJSON *requested = cJSON_AddObjectToObject(o,"requested_motion"), *applied = cJSON_AddObjectToObject(o,"applied_motion");
     number(requested,"forward_m_s",s.requested_motion.forward_m_s); number(requested,"yaw_rate_rad_s",s.requested_motion.yaw_rate_rad_s);

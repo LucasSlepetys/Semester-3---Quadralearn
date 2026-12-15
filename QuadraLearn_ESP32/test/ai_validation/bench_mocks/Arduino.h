@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string>
+#define SERIAL_8N1 0
 struct AiSerial {
     std::string input, output;
     int capacity = 64;
@@ -17,7 +18,7 @@ struct AiSerial {
         if (queued<0) queued=0;
         drained_at_us=*clock_us;
     }
-    void begin(unsigned long rate) { baud = rate; }
+    void begin(unsigned long rate,int=SERIAL_8N1,int=-1,int=-1) { baud = rate; }
     int availableForWrite(void) { drain(); return capacity-(int)(queued+0.999999); }
     int available(void) { return (int)input.size(); }
     int read(void) { if (input.empty()) return -1; int c = (unsigned char)input[0]; input.erase(0,1); return c; }

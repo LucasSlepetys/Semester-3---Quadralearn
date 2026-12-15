@@ -85,12 +85,12 @@ RequestResult locomotion_set_posture(
 /**
  * @brief Store the gait to use for the next Start. API02.
  * @param request Caller ID and ESP32 handling time.
- * @param gait GAIT_CRAWL initially; GAIT_TROT is recognized but deferred.
+ * @param gait GAIT_CRAWL (boot default) or GAIT_TROT.
  * @return Acceptance when stored, or a fixed rejection such as unsupported gait.
- * Allowed in the same situations as set_posture. Does not move the robot or
+ * Allowed before Start or after an explicit Stop finishes. Does not move or
  * enable output. Unsupported selection preserves the previous gait.
  * Completion: command[CMD_SELECT_GAIT] is completed and status.gait is updated.
- * @note Crawl is implemented; trot remains unsupported.
+ * @note A zero motion request retains Start and cannot unlock selection.
  */
 RequestResult locomotion_select_gait(
     const RequestContext *request,
@@ -214,6 +214,9 @@ void locomotion_get_status(
  * Preparation still requires Disable/Prepare.
  */
 void locomotion_notify_control_loss(uint64_t now_us);
+
+/** Peak elapsed time while trot is armed, measured by the hardware loop. */
+void locomotion_record_timing(uint32_t loop_us, uint32_t math_us);
 
 #ifdef __cplusplus
 }

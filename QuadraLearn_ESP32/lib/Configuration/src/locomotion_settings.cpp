@@ -31,6 +31,27 @@ static const uint64_t INITIAL_FEEDBACK_MAX_AGE_US = 250000;
 //New targets at most every 20 ms; a longer-than-100-ms control gap interrupts preparation.
 static const uint64_t CONTROL_PERIOD_US = 20000, MAX_UPDATE_GAP_US = 100000;
 
+// TROT ONLY. Starting values for a supported test on flat ground.
+// Swing one diagonal, then plant all four before exchanging pairs.
+// Full period = 2 * (swing + overlap) * CONTROL_PERIOD_US = 600 ms.
+// Lower lift reduces knee speed. Trim moves the landing footprint, +x forward, +y left.
+// The zero-gain IMU remains a monitor. Do not increase limits to force a fast run.
+static const double TROT_RAD_PER_DEG = 3.14159265358979323846 / 180.0;
+static const TrotSettings TROT = {
+    12, 3,                 // swing, overlap [frames]. Keep at least 3 overlap frames.
+    0.007, 0.120,          // lift [m], full straight speed [m/s]
+    0.600,                 // full pivot [rad/s]. 0.36 rad per 600 ms cycle.
+    0.100, 0.55,           // forward [m/s^2] and yaw [rad/s^2] acceleration
+    205.0 * TROT_RAD_PER_DEG,    // commanded joint speed, also capped by shared 240 deg/s
+    0.0035, 0.000,         // footprint trim [m]. CAD CoM is ~3.7 mm ahead of foot centre
+    3.0 * TROT_RAD_PER_DEG,      // reserve inside each installed limit
+    0.015,                 // maximum projected CoM offset from diagonal [m], heuristic
+    12.0 * TROT_RAD_PER_DEG,     // abort above this roll/pitch error [rad]
+    24.0 * TROT_RAD_PER_DEG,     // persistent feedback error threshold [rad]
+    300000, 45000000,      // feedback timeout, maximum continuous trot [us]
+    25                     // initial teleop percentage. Full speed is explicit.
+};
+
 //Grounded correction only; false keeps the planned posture open-loop.
 static const bool ATTITUDE_ENABLED = true;
 //P: extra tilt per measured angle error; order is roll, pitch.
@@ -115,6 +136,7 @@ void locomotion_settings_prepare(LocomotionConfig *out, const ServoConfiguration
     double v_q=BASE_JOINT_SPEED_DEG_S*k;
     if(v_q>MAX_JOINT_SPEED_DEG_S) v_q=MAX_JOINT_SPEED_DEG_S;
     out->max_joint_speed_rad_s=v_q*r;
+    out->trot = TROT;
     out->crawl = {CRAWL_CYCLE_S/k, CRAWL_FORWARD_M_S*k, CRAWL_YAW_RAD_S*k,
         CRAWL_MAX_STRIDE_M, CRAWL_MAX_CYCLE_YAW_DEG*r,
         CRAWL_VELOCITY_RAMP_M_S2*k*k, CRAWL_YAW_RAMP_RAD_S2*k*k,

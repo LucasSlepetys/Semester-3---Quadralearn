@@ -94,7 +94,12 @@ void robot_runtime_update(void)
     servo_output_get_report(&output);
     if (failed_submission) { output = submission_failure; failed_submission = 0; }
     ServoOutputInstruction instruction;
+    static uint64_t previous_pass;
+    uint64_t math_start=(uint64_t)esp_timer_get_time();
     locomotion_update(now_us,&feedback,&imu,&output,&instruction);
+    locomotion_record_timing(previous_pass ? (uint32_t)(now_us-previous_pass) : 0,
+        (uint32_t)((uint64_t)esp_timer_get_time()-math_start));
+    previous_pass=now_us;
 #ifdef QUADRALEARN_CRAWL_TEST
     crawl_test_app_update(now_us,link.healthy);
 #endif
