@@ -47,6 +47,10 @@ class GoalApproach:
         self._last_seen_t = None
         self._prev_odom = None
 
+    def mark_reached(self) -> None:
+        self._goal_active = True
+        self._goal_reached = True
+
     def _compute_planar_delta(
         self, odom_pose: OdomPose | None
     ) -> tuple[float, float, float]:

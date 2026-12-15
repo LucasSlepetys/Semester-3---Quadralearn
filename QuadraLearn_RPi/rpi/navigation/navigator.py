@@ -57,23 +57,27 @@ class NavigationConfig:
     # General
     max_forward_m_s: float = 0.015
     max_turn_rad_s: float = 0.060
-    robot_half_width_m: float = 0.12
-    front_edge_offset_m: float = 0.0
+    robot_half_width_m: float = 0.135
+    front_edge_offset_m: float = 0.21
     sensor_timeout_s: float | None = 0.50
     # Goal Approach
     entry_debounce_frames: int | None = 3
     t_lost_timeout_s: float = 3.5
-    cam_blind_trigger_m: float = 0.27
-    arrival_threshold_m: float = 0.05
-    # Shared Avoidance
+    cam_blind_trigger_m: float = 0.35
+    arrival_threshold_m: float = 0.20
+    goal_blocked_arrival_m: float = 0.25
+    # Shared Avoidance & Straight-Line Yaw Hold
     avoidance_phase: int = 1
     scan_duration_s: float | None = 2.0
-    hard_stop_m: float = 0.25
+    hard_stop_m: float = 0.10
     safety_margin_m: float = 0.04
     odometry_shifting: bool = True
+    enable_yaw_compensation: bool = True
+    yaw_kp: float = 0.5
+    max_yaw_correction_rad_s: float = 0.045
     # Phase 1
-    phase1_stop_dist_m: float = 0.35
-    phase1_resume_dist_m: float = 0.45
+    phase1_stop_dist_m: float = 0.20
+    phase1_resume_dist_m: float = 0.30
     phase1_min_turn_deg: float = 45.0
     phase1_max_turn_deg: float = 135.0
     phase1_kp_turn: float = 1.0
@@ -144,6 +148,21 @@ class NavigationConfig:
         if not isinstance(raw_shifting, bool):
             raise TypeError(f"odometry_shifting must be a bool, got {raw_shifting!r}")
 
+        if not isinstance(self.enable_yaw_compensation, bool):
+            raise TypeError(
+                "enable_yaw_compensation must be a bool, "
+                f"got {self.enable_yaw_compensation!r}"
+            )
+        for name in ("yaw_kp", "max_yaw_correction_rad_s", "goal_blocked_arrival_m"):
+            raw_val: Any = getattr(self, name)
+            if (
+                isinstance(raw_val, bool)
+                or not isinstance(raw_val, (int, float))
+                or not math.isfinite(raw_val)
+                or raw_val < 0.0
+            ):
+                raise ValueError(f"{name} must be finite >= 0, got {raw_val!r}")
+
 
 class AutonomousNavigator:
     def __init__(self, config: NavigationConfig | None = None) -> None:
@@ -173,10 +192,48 @@ class AutonomousNavigator:
         self._pivot_accumulated_rad: float = 0.0
         self._pivot_prev_yaw: float | None = None
         self._pivot_start_t: float | None = None
+        self._straight_hold_yaw: float | None = None
 
     @property
     def state(self) -> NavState:
         return self._state
+
+    def reconfigure(
+        self,
+        *,
+        avoidance_phase: int | None = None,
+        enable_yaw_compensation: bool | None = None,
+    ) -> None:
+        if self._state != NavState.INACTIVE:
+            raise RuntimeError("Cannot reconfigure AutonomousNavigator while active.")
+        if avoidance_phase is not None:
+            if (
+                isinstance(avoidance_phase, bool)
+                or not isinstance(avoidance_phase, int)
+                or avoidance_phase not in (1, 2)
+            ):
+                raise ValueError(f"Unsupported avoidance_phase: {avoidance_phase!r}")
+            if avoidance_phase != self._config.avoidance_phase:
+                self._config.avoidance_phase = avoidance_phase
+                self._avoidance = (
+                    WalkStopTurnAvoidance(self._config)
+                    if avoidance_phase == 1
+                    else VfhAvoidance(self._config)
+                )
+                self._billiard = (
+                    BilliardSweepPolicy(self._config)
+                    if isinstance(self._avoidance, VfhAvoidance)
+                    and self._config.use_billiard_sweep
+                    else None
+                )
+        if enable_yaw_compensation is not None:
+            if not isinstance(enable_yaw_compensation, bool):
+                raise TypeError(
+                    "enable_yaw_compensation must be a bool, "
+                    f"got {enable_yaw_compensation!r}"
+                )
+            self._config.enable_yaw_compensation = enable_yaw_compensation
+        self.reset()
 
     def reset(self) -> None:
         self._state = NavState.INACTIVE
@@ -190,6 +247,7 @@ class AutonomousNavigator:
         self._pivot_accumulated_rad = 0.0
         self._pivot_prev_yaw = None
         self._pivot_start_t = None
+        self._straight_hold_yaw = None
         self._goal_approach.reset()
         if self._billiard is not None:
             self._billiard.reset()
@@ -261,7 +319,11 @@ class AutonomousNavigator:
     ) -> float | None:
         if self._state == NavState.APPROACH:
             return goal_status.desired_yaw
-        if self._billiard is not None and odom_pose is not None:
+        if (
+            self._billiard is not None
+            and odom_pose is not None
+            and self._config.enable_yaw_compensation
+        ):
             return self._billiard.get_target_yaw(odom_pose.yaw)
         return None
 
@@ -367,6 +429,7 @@ class AutonomousNavigator:
         if self._state == NavState.GOAL_REACHED:
             return self._pack_output(0.0, 0.0, t_now)
         if self._state == NavState.APPROACH:
+            self._straight_hold_yaw = None
             if self._billiard is not None:
                 self._billiard.clear_heading()
             if prev_state == NavState.SEARCH:
@@ -381,6 +444,7 @@ class AutonomousNavigator:
         eval_cloud = point_cloud
         after_post_turn_scan = False
         if self._motion_phase == _MotionPhase.SCANNING:
+            self._straight_hold_yaw = None
             scan_duration = self._config.scan_duration_s
             if self._t_scan_start is None:
                 self._t_scan_start = float(t_now)
@@ -405,6 +469,7 @@ class AutonomousNavigator:
         # 5. PIVOTING
         target_yaw = self._compute_target_yaw(odom_pose, goal_status)
         if self._motion_phase == _MotionPhase.PIVOTING:
+            self._straight_hold_yaw = None
             if self._is_pivot_complete(eval_cloud, odom_pose, target_yaw, t_now):
                 self._last_heading = None
                 self._pivot_plan = None
@@ -427,11 +492,27 @@ class AutonomousNavigator:
                 )
 
         # 6. DRIVING
+        in_approach = self._state == NavState.APPROACH
+        straight_yaw_error: float | None = None
+        if (
+            self._state == NavState.SEARCH
+            and self._config.enable_yaw_compensation
+            and odom_pose is not None
+        ):
+            if self._straight_hold_yaw is None:
+                self._straight_hold_yaw = odom_pose.yaw
+            diff = self._straight_hold_yaw - odom_pose.yaw
+            straight_yaw_error = math.atan2(math.sin(diff), math.cos(diff))
+        else:
+            self._straight_hold_yaw = None
+
         result = self._avoidance.compute_drive(
             eval_cloud,
             target_yaw,
             self._last_heading,
             after_scan=after_post_turn_scan,
+            straight_yaw_error=straight_yaw_error,
+            allow_close_approach=in_approach,
         )
         if result is not None:
             cmd, chosen_heading = result
@@ -440,6 +521,13 @@ class AutonomousNavigator:
             return self._pack_output(cmd.forward_m_s, cmd.turn_rad_s, t_now)
 
         self._last_heading = None
+        self._straight_hold_yaw = None
+        if in_approach:
+            if goal_status.distance_m <= self._config.goal_blocked_arrival_m:
+                self._goal_approach.mark_reached()
+                self._state = NavState.GOAL_REACHED
+            return self._pack_output(0.0, 0.0, t_now)
+
         latched_hint = self._latched_turn_sign if after_post_turn_scan else None
         plan = self._avoidance.plan_pivot(
             eval_cloud,

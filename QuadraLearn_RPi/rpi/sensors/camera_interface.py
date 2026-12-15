@@ -4,7 +4,10 @@ import math
 import threading
 import time
 from collections.abc import Callable
-from typing import List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from ..config import CameraConfig
 
 import cv2
 import numpy as np
@@ -20,11 +23,11 @@ except ImportError:
         PointTag,
     )
 
-# --- DEFAULT PHYSICAL MOUNT GEOMETRY (UPDATE FOR ROBOT CHASSIS) ---
-DEFAULT_CAM_HEIGHT_M = 0.095
+# --- DEFAULT PHYSICAL MOUNT GEOMETRY (SYNCED WITH ESP32 CAD) ---
+DEFAULT_CAM_HEIGHT_M = 0.1932
 DEFAULT_CAM_PITCH_RAD = math.radians(32.0)  # Positive = tilted downward
 DEFAULT_CAM_ROLL_RAD = 0.0
-DEFAULT_CAM_X_OFFSET_M = 0.0  # Forward offset from body center
+DEFAULT_CAM_X_OFFSET_M = 0.1687  # Forward offset from body center
 DEFAULT_CAM_ROTATED_180 = True  # True when camera module is mounted upside down
 
 # --- DEFAULT RED TAPE CIELAB & FLOOR SAMPLING ---
@@ -34,6 +37,7 @@ DEFAULT_LAB_HIGH = np.array([255, 255, 255], dtype=np.uint8)
 MIN_CONTOUR_AREA = 300
 CONTOUR_STEP_PX = 8
 FLOOR_GRID_RES_M = 0.02  # Downsample to evenly spaced 2 cm 2D floor points
+MIN_RANGE_M = 0.05
 MAX_RANGE_M = 1.20
 MAX_LATERAL_M = 0.80
 
@@ -130,19 +134,56 @@ class CameraInterface:
         imu_provider: Optional[Callable[[], Tuple[float, float]]] = None,
         clock: Callable[[], float] = time.monotonic,
         cam_rotated_180: bool = DEFAULT_CAM_ROTATED_180,
+        config: Optional[CameraConfig] = None,
     ) -> None:
-        self.cam_height_m = float(cam_height_m)
-        self.cam_pitch_rad = float(cam_pitch_rad)
-        self.cam_roll_rad = float(cam_roll_rad)
-        self.cam_x_offset_m = float(cam_x_offset_m)
-        self.cam_rotated_180 = bool(cam_rotated_180)
-        self.target_marker_id = target_marker_id
-        self.period_s = 1.0 / max(1.0, float(target_hz))
+        if config is not None:
+            self.cam_height_m = float(config.cam_height_m)
+            self.cam_pitch_rad = float(config.cam_pitch_rad)
+            self.cam_roll_rad = float(config.cam_roll_rad)
+            self.cam_x_offset_m = float(config.cam_x_offset_m)
+            self.cam_rotated_180 = bool(config.rotate_180)
+            self.target_marker_id = config.target_marker_id
+            self.period_s = 1.0 / max(1.0, float(config.target_hz))
+            self.marker_size_m = float(config.marker_size_m)
+            self.lab_low = np.array(config.lab_low, dtype=np.uint8)
+            self.lab_high = np.array(config.lab_high, dtype=np.uint8)
+            self.min_contour_area_px = float(config.min_contour_area_px)
+            self.contour_step_px = int(config.contour_step_px)
+            self.floor_grid_res_m = float(config.floor_grid_res_m)
+            self.min_range_m = float(config.min_range_m)
+            self.max_range_m = float(config.max_range_m)
+            self.max_lateral_m = float(config.max_lateral_m)
+        else:
+            self.cam_height_m = float(cam_height_m)
+            self.cam_pitch_rad = float(cam_pitch_rad)
+            self.cam_roll_rad = float(cam_roll_rad)
+            self.cam_x_offset_m = float(cam_x_offset_m)
+            self.cam_rotated_180 = bool(cam_rotated_180)
+            self.target_marker_id = target_marker_id
+            self.period_s = 1.0 / max(1.0, float(target_hz))
+            self.marker_size_m = float(MARKER_SIZE_M)
+            self.lab_low = DEFAULT_LAB_LOW.copy()
+            self.lab_high = DEFAULT_LAB_HIGH.copy()
+            self.min_contour_area_px = float(MIN_CONTOUR_AREA)
+            self.contour_step_px = int(CONTOUR_STEP_PX)
+            self.floor_grid_res_m = float(FLOOR_GRID_RES_M)
+            self.min_range_m = float(MIN_RANGE_M)
+            self.max_range_m = float(MAX_RANGE_M)
+            self.max_lateral_m = float(MAX_LATERAL_M)
+
         self.imu_provider = imu_provider
         self.clock = clock
 
-        self.lab_low = DEFAULT_LAB_LOW.copy()
-        self.lab_high = DEFAULT_LAB_HIGH.copy()
+        half_m = self.marker_size_m / 2.0
+        self._marker_pts = np.array(
+            [
+                [-half_m, half_m, 0.0],
+                [half_m, half_m, 0.0],
+                [half_m, -half_m, 0.0],
+                [-half_m, -half_m, 0.0],
+            ],
+            dtype=np.float32,
+        )
         self._open_kernel = np.ones((3, 3), np.uint8)
         self._close_kernel = np.ones((5, 5), np.uint8)
 
@@ -273,7 +314,7 @@ class CameraInterface:
             idx = int(matches[0])
 
         ok, _, tvec = cv2.solvePnP(
-            MARKER_PTS, corners[idx][0], K, DIST, flags=cv2.SOLVEPNP_IPPE_SQUARE
+            self._marker_pts, corners[idx][0], K, DIST, flags=cv2.SOLVEPNP_IPPE_SQUARE
         )
         if not ok:
             return GoalObservation.not_detected(ts)
@@ -314,8 +355,8 @@ class CameraInterface:
         )
         uv_samples: List[Tuple[int, int]] = []
         for cnt in contours:
-            if cv2.contourArea(cnt) >= MIN_CONTOUR_AREA:
-                uv_samples.extend(_sample_contour_uniform(cnt, CONTOUR_STEP_PX))
+            if cv2.contourArea(cnt) >= self.min_contour_area_px:
+                uv_samples.extend(_sample_contour_uniform(cnt, self.contour_step_px))
 
         if not uv_samples:
             return PointCloud.empty(ts)
@@ -335,10 +376,10 @@ class CameraInterface:
             t = -self.cam_height_m / float(ray[2])
             x_b = self.cam_x_offset_m + t * float(ray[0])
             y_b = t * float(ray[1])
-            if 0.05 <= x_b <= MAX_RANGE_M and abs(y_b) <= MAX_LATERAL_M:
+            if self.min_range_m <= x_b <= self.max_range_m and abs(y_b) <= self.max_lateral_m:
                 floor_xy.append((x_b, y_b))
 
-        evenly_spaced = _downsample_floor_grid(floor_xy, FLOOR_GRID_RES_M)
+        evenly_spaced = _downsample_floor_grid(floor_xy, self.floor_grid_res_m)
         return PointCloud.from_xy(evenly_spaced, PointTag.BOUNDARY, ts)
 
     def _loop(self) -> None:

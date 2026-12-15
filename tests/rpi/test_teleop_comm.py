@@ -126,13 +126,9 @@ class TestTeleopComm(unittest.TestCase):
         self.assertIsNone(receiver.bound_port)
         self.assertIsNone(receiver.receive_latest())
 
-    def test_sender_parse_args_and_config_validation(self) -> None:
-        args = teleop_sender.parse_args(
-            ["--rpi-ip", "192.168.1.42", "--port", "5010", "--hz", "25"]
-        )
-        self.assertEqual(args.rpi_ip, "192.168.1.42")
-        self.assertEqual(args.port, 5010)
-        self.assertAlmostEqual(args.hz, 25.0)
+    def test_sender_and_receiver_config_validation(self) -> None:
+        self.assertFalse(hasattr(teleop_sender, "parse_args"))
+        self.assertFalse(hasattr(teleop_sender, "main"))
 
         with self.assertRaises(ValueError):
             TeleopSenderConfig(rpi_ip="   ")

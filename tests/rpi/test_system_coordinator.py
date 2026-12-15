@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import json
 import unittest
+import urllib.error
+import urllib.request
 from unittest import mock
 
 import numpy as np
 
 from rpi import main as rpi_main
+from rpi.config import DEFAULT_CMD_PORT, DEFAULT_PC_IP, DEFAULT_TELEMETRY_PORT, DEFAULT_TELEOP_PORT
 from rpi.contracts import (
     GoalObservation,
     MotionCommand,
@@ -21,10 +25,13 @@ from rpi.coordinator.system_coordinator import SystemCoordinator
 from rpi.coordinator.tasks import (
     BaseTask,
     SensorSnapshot,
+    SequenceTask,
     TaskOutcome,
     TaskStepResult,
+    build_routine_steps,
 )
 from rpi.esp32_comm.esp32_interface import Esp32InterfaceConfig
+from rpi.pc_comm.command_server import CommandServer
 
 
 def _sensors(t_now: float) -> SensorSnapshot:
@@ -257,33 +264,54 @@ class TestSystemCoordinator(unittest.TestCase):
     def test_rpi_main_parse_args(self) -> None:
         args = rpi_main.parse_args(
             [
-                "--pc-ip",
-                "192.168.1.50",
-                "--telemetry-port",
-                "5005",
-                "--teleop-port",
-                "5006",
-                "--initial-mode",
-                "teleop",
-                "--esp32-port",
-                "/dev/ttyUSB0",
+                "--pc-ip", "192.168.1.50",
+                "--telemetry-port", "5005",
+                "--teleop-port", "5006",
+                "--cmd-port", "5010",
+                "--initial-mode", "teleop",
+                "--esp32-port", "/dev/ttyUSB0",
+                "--avoidance-mode", "phase2",
+                "--no-enable-yaw-comp",
+                "--dry-run",
             ]
         )
         self.assertEqual(args.pc_ip, "192.168.1.50")
         self.assertEqual(args.telemetry_port, 5005)
         self.assertEqual(args.teleop_port, 5006)
+        self.assertEqual(args.cmd_port, 5010)
         self.assertEqual(args.initial_mode, "teleop")
         self.assertEqual(args.esp32_port, "/dev/ttyUSB0")
+        self.assertEqual(args.avoidance_mode, "phase2")
+        self.assertFalse(args.enable_yaw_comp)
+        self.assertTrue(args.dry_run)
 
-        defaults = rpi_main.parse_args(["--pc-ip", "127.0.0.1"])
-        self.assertEqual(defaults.telemetry_port, 5005)
-        self.assertIsNone(defaults.teleop_port)
+        defaults = rpi_main.parse_args([])
+        self.assertEqual(defaults.pc_ip, DEFAULT_PC_IP)
+        self.assertEqual(defaults.telemetry_port, DEFAULT_TELEMETRY_PORT)
+        self.assertEqual(defaults.teleop_port, DEFAULT_TELEOP_PORT)
+        self.assertEqual(defaults.cmd_port, DEFAULT_CMD_PORT)
+        self.assertTrue(defaults.enable_telemetry)
+        self.assertTrue(defaults.enable_teleop)
+        self.assertTrue(defaults.enable_cmd_server)
+        self.assertTrue(defaults.enable_odometry)
+        self.assertTrue(defaults.enable_yaw_comp)
+        self.assertEqual(defaults.avoidance_mode, "phase1")
         self.assertEqual(defaults.initial_mode, "idle")
         self.assertIsNone(defaults.esp32_port)
+        self.assertFalse(defaults.dry_run)
 
-        esp_default = rpi_main.parse_args(["--esp32-port"])
-        self.assertEqual(esp_default.esp32_port, "/dev/serial0")
-        self.assertFalse(esp_default.enable_luna)
+        # Backwards-compatible aliases & --esp32-port without value.
+        compat = rpi_main.parse_args(
+            ["--esp32-port", "--avoidance-phase", "2", "--no-odometry-shifting", "--initial-mode", "manual_goal", "--goal-distance-m", "0.5"]
+        )
+        self.assertEqual(compat.esp32_port, "/dev/serial0")
+        self.assertEqual(compat.avoidance_mode, "phase2")
+        self.assertFalse(compat.enable_odometry)
+        self.assertEqual(compat.initial_mode, "manual_goal")
+        self.assertAlmostEqual(compat.goal_distance_m, 0.5)
+
+        with self.assertRaises(SystemExit):
+            rpi_main.parse_args(["--no-enable-teleop", "--initial-mode", "teleop"])
 
     def test_rpi_main_parse_args_enable_luna(self) -> None:
         defaults = rpi_main.parse_args([])
@@ -419,6 +447,13 @@ class TestSystemCoordinator(unittest.TestCase):
                 events.append("get_lidar_cloud")
                 return PointCloud.empty(1.0)
 
+            def send_motion_command(self, cmd: MotionCommand) -> None:
+                del cmd
+
+            def request_pause_in_place(self) -> tuple[bool, str]:
+                events.append("pause_in_place")
+                return (True, "PAUSED_IN_PLACE")
+
             def request_luna_start_sweep(self) -> tuple[bool, str]:
                 events.append("start_sweep")
                 return (True, "COMM_OK")
@@ -450,6 +485,8 @@ class TestSystemCoordinator(unittest.TestCase):
                 initial_mode="autonomous",
                 esp32_port="/dev/serial0",
                 enable_luna=True,
+                enable_telemetry=False,
+                enable_cmd_server=False,
             )
 
         self.assertEqual(len(captured_config), 1)
@@ -463,8 +500,9 @@ class TestSystemCoordinator(unittest.TestCase):
                 "cam_start",
                 "take_lidar_cloud",
                 "start_sweep",
-                "cam_stop",
+                "pause_in_place",
                 "stop_sweep",
+                "cam_stop",
                 "esp_stop",
             ],
         )
@@ -487,6 +525,8 @@ class TestSystemCoordinator(unittest.TestCase):
                 initial_mode="idle",
                 esp32_port="/dev/serial0",
                 enable_luna=True,
+                enable_telemetry=False,
+                enable_cmd_server=False,
             )
         self.assertTrue(any("LUNA_HW_ERROR" in msg for msg in shutdown_cm.output))
         self.assertNotIn("start_sweep", events)
@@ -495,7 +535,13 @@ class TestSystemCoordinator(unittest.TestCase):
         # Direct programmatic run(enable_luna=True, esp32_port=None) fails fast.
         with mock.patch.object(rpi_main, "CameraInterface", _FakeCam):
             with self.assertRaises(ValueError):
-                rpi_main.run(initial_mode="idle", esp32_port=None, enable_luna=True)
+                rpi_main.run(
+                    initial_mode="idle",
+                    esp32_port=None,
+                    enable_luna=True,
+                    enable_telemetry=False,
+                    enable_cmd_server=False,
+                )
 
         # Shutdown still stops Luna sweep & closes ESP32 even if cam.stop() raises.
         events.clear()
@@ -521,6 +567,8 @@ class TestSystemCoordinator(unittest.TestCase):
                 initial_mode="autonomous",
                 esp32_port="/dev/serial0",
                 enable_luna=True,
+                enable_telemetry=False,
+                enable_cmd_server=False,
             )
         self.assertTrue(any("stopping camera" in msg for msg in cam_cm.output))
         self.assertEqual(
@@ -530,8 +578,9 @@ class TestSystemCoordinator(unittest.TestCase):
                 "cam_start",
                 "take_lidar_cloud",
                 "start_sweep",
-                "cam_stop_fail",
+                "pause_in_place",
                 "stop_sweep",
+                "cam_stop_fail",
                 "esp_stop",
             ],
         )
@@ -560,6 +609,8 @@ class TestSystemCoordinator(unittest.TestCase):
                     initial_mode="autonomous",
                     esp32_port="/dev/serial0",
                     enable_luna=True,
+                    enable_telemetry=False,
+                    enable_cmd_server=False,
                 )
         self.assertEqual(
             events,
@@ -568,8 +619,9 @@ class TestSystemCoordinator(unittest.TestCase):
                 "cam_start",
                 "take_lidar_cloud",
                 "start_sweep",
-                "cam_stop",
+                "pause_in_place",
                 "stop_sweep_interrupt",
+                "cam_stop",
                 "esp_stop",
             ],
         )
@@ -638,6 +690,188 @@ class TestSystemCoordinator(unittest.TestCase):
         )
         np.testing.assert_allclose(merged.timestamps, [10.05, 10.05, 10.0])
         self.assertAlmostEqual(merged.timestamp, 10.05)
+
+    def test_sequence_task_routines_and_stop_interruption(self) -> None:
+        coord = SystemCoordinator(tasks={SystemState.SEQUENCE: SequenceTask()})
+
+        # R1: stand(2.0 s) -> +1.0 m -> -1.0 m
+        r1_steps = build_routine_steps("r1", stand_s=2.0)
+        cmd, st = coord.step(
+            _sensors(0.0),
+            pending_request=TaskRequest.start(SystemState.SEQUENCE, sequence_steps=r1_steps),
+        )
+        self.assertEqual((st.state, st.event), (SystemState.SEQUENCE, SystemEvent.RUNNING))
+        self.assertEqual((cmd.forward_m_s, cmd.turn_rad_s), (0.0, 0.0))
+
+        cmd, _ = coord.step(_sensors(2.0))
+        self.assertGreater(cmd.forward_m_s, 0.0)
+        cmd, _ = coord.step(_sensors(70.0))
+        self.assertLess(cmd.forward_m_s, 0.0)
+        cmd, st = coord.step(_sensors(140.0))
+        self.assertEqual((st.state, st.event), (SystemState.IDLE, SystemEvent.COMPLETED))
+        self.assertEqual(cmd.forward_m_s, 0.0)
+
+        # R2: combined +0.015 m/s + +0.060 rad/s arc for duration_s
+        r2_steps = build_routine_steps("r2", duration_s=10.0)
+        cmd, st = coord.step(
+            _sensors(200.0),
+            pending_request=TaskRequest.start(SystemState.SEQUENCE, sequence_steps=r2_steps),
+        )
+        self.assertAlmostEqual(cmd.forward_m_s, 0.015)
+        self.assertAlmostEqual(cmd.turn_rad_s, 0.060)
+        _, st = coord.step(_sensors(210.0))
+        self.assertEqual((st.state, st.event), (SystemState.IDLE, SystemEvent.COMPLETED))
+
+        # R7: alternating +0.5/-0.5 m with max duration & immediate STOP interruption
+        r7_steps = build_routine_steps("r7")
+        cmd, st = coord.step(
+            _sensors(300.0),
+            pending_request=TaskRequest.start(
+                SystemState.SEQUENCE, sequence_steps=r7_steps, sequence_repeat=10, sequence_max_duration_s=1800.0
+            ),
+        )
+        self.assertGreater(cmd.forward_m_s, 0.0)
+        cmd_stop, st_stop = coord.step(_sensors(301.0), pending_request=TaskRequest.stop(301.0))
+        self.assertEqual((st_stop.state, st_stop.event), (SystemState.IDLE, SystemEvent.STOPPED))
+        self.assertEqual((cmd_stop.forward_m_s, cmd_stop.turn_rad_s), (0.0, 0.0))
+
+    def test_command_server_loopback_http(self) -> None:
+        seen: list[tuple[str, dict[str, object]]] = []
+
+        def status_fn() -> dict[str, object]:
+            return {"state": "IDLE", "ok": True}
+
+        def cmd_fn(cmd: str, params: dict[str, object]) -> tuple[bool, str, str, dict[str, object]]:
+            seen.append((cmd, params))
+            if cmd == "disable_pwm" and params.get("confirm_supported") is not True:
+                return (False, "CONFIRM_REQUIRED", "confirm_supported required", status_fn())
+            return (True, "OK", f"ran {cmd}", status_fn())
+
+        srv = CommandServer("127.0.0.1", 0, status_fn, cmd_fn)
+        srv.start()
+        self.addCleanup(srv.close)
+        base = f"http://127.0.0.1:{srv.bound_port}"
+
+        with urllib.request.urlopen(f"{base}/status", timeout=2.0) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "*")
+            self.assertEqual(json.loads(resp.read()), {"state": "IDLE", "ok": True})
+
+        def _post(raw: bytes) -> tuple[int, dict[str, object]]:
+            req = urllib.request.Request(f"{base}/cmd", data=raw, headers={"Content-Type": "application/json"}, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=2.0) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+
+        code, body = _post(json.dumps({"cmd": "pause"}).encode())
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(seen[-1], ("pause", {}))
+
+        code, body = _post(json.dumps({"cmd": "disable_pwm", "params": {}}).encode())
+        self.assertEqual(code, 200)
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["code"], "CONFIRM_REQUIRED")
+
+        code, body = _post(b'{"cmd": "pause", "params": {"x": NaN}}')
+        self.assertEqual(code, 400)
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["code"], "BAD_REQUEST")
+
+    def test_rpi_main_locomotion_sink_dry_run_and_safe_teardown(self) -> None:
+        class _Cam:
+            def __init__(self, target_hz: float, imu_provider: object = None) -> None:
+                del target_hz, imu_provider
+
+            def start(self) -> None:
+                pass
+
+            def get_latest(self) -> tuple[GoalObservation, PointCloud]:
+                t = rpi_main.time.monotonic()
+                return (GoalObservation.not_detected(t), PointCloud.empty(t))
+
+            def stop(self) -> None:
+                pass
+
+        class _Esp:
+            def __init__(self) -> None:
+                self.is_healthy = False
+                self.motions: list[MotionCommand] = []
+                self.paused = 0
+                self.stopped = 0
+                self.disabled_pwm = 0
+
+            def start(self) -> None:
+                self.is_healthy = True
+
+            def stop(self) -> None:
+                self.is_healthy = False
+
+            def get_tilt_rad(self) -> tuple[float, float]:
+                return (0.0, 0.0)
+
+            def get_odom(self) -> None:
+                return None
+
+            def take_lidar_cloud(self) -> None:
+                return None
+
+            def get_locomotion_status(self) -> tuple[dict[str, object], float]:
+                return ({"pwm_state": "PWM_ENABLED"}, 0.0)
+
+            def send_motion_command(self, cmd: MotionCommand) -> None:
+                self.motions.append(cmd)
+
+            def request_pause_in_place(self) -> tuple[bool, str]:
+                self.paused += 1
+                return (True, "PAUSED_IN_PLACE")
+
+            def request_stop(self) -> tuple[bool, str]:
+                self.stopped += 1
+                return (True, "COMM_OK")
+
+            def request_disable_pwm(self) -> tuple[bool, str]:
+                self.disabled_pwm += 1
+                return (True, "COMM_OK")
+
+        # Normal run: locomotion_sink wired, KeyboardInterrupt pauses in place (never stop/disable_pwm).
+        esp_live = _Esp()
+        with (
+            mock.patch.object(rpi_main, "CameraInterface", _Cam),
+            mock.patch.object(rpi_main.Esp32Interface, "from_port", return_value=esp_live),
+            mock.patch.object(rpi_main.time, "sleep", side_effect=KeyboardInterrupt),
+            mock.patch.object(rpi_main.sys.stdin, "isatty", return_value=False),
+        ):
+            rpi_main.run(
+                hz=10.0, initial_mode="manual_goal", goal_distance_m=0.5,
+                esp32_port="/dev/serial0", dry_run=False,
+                enable_telemetry=False, enable_cmd_server=False,
+            )
+        self.assertGreaterEqual(len(esp_live.motions), 1)
+        self.assertGreater(esp_live.motions[0].forward_m_s, 0.0)
+        self.assertEqual(esp_live.paused, 1)
+        self.assertEqual(esp_live.stopped, 0)
+        self.assertEqual(esp_live.disabled_pwm, 0)
+
+        # Dry-run: locomotion_sink omitted, no pause_in_place/stop/disable_pwm sent.
+        esp_dry = _Esp()
+        with (
+            mock.patch.object(rpi_main, "CameraInterface", _Cam),
+            mock.patch.object(rpi_main.Esp32Interface, "from_port", return_value=esp_dry),
+            mock.patch.object(rpi_main.time, "sleep", side_effect=KeyboardInterrupt),
+            mock.patch.object(rpi_main.sys.stdin, "isatty", return_value=False),
+        ):
+            rpi_main.run(
+                hz=10.0, initial_mode="manual_goal", goal_distance_m=0.5,
+                esp32_port="/dev/serial0", dry_run=True,
+                enable_telemetry=False, enable_cmd_server=False,
+            )
+        self.assertEqual(esp_dry.motions, [])
+        self.assertEqual(esp_dry.paused, 0)
+        self.assertEqual(esp_dry.stopped, 0)
+        self.assertEqual(esp_dry.disabled_pwm, 0)
 
     def test_camera_interface_import_runtime_skip_when_picamera2_missing(self) -> None:
         try:

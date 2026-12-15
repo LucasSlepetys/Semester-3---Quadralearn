@@ -12,20 +12,19 @@
 #include <string.h>
 
 static const JointMapping UNCONFIGURED_MAPPING = {
-    JOINT_MAPPING_UNCONFIGURED, NAN, NAN, NAN, 0, 0, 0, NAN
-};
+    JOINT_MAPPING_UNCONFIGURED, NAN, NAN, NAN, 0, 0, 0, NAN};
 static const ServoJointLimits UNCONFIGURED_LIMITS = {0, NAN, NAN, NAN, NAN};
 
-//Temporary S14 defaults. Positive feedback_V subtracts from every table voltage.
-//Set to zero after replacing the table with a corrected calibration.
+// Temporary S14 defaults. Positive feedback_V subtracts from every table voltage.
+// Set to zero after replacing the table with a corrected calibration.
 const double TEMP_OFFSET_FEEDBACK_V = 0.0;
-//Positive pwm_us lengthens S14 pulses. UI changes last only until restart.
+// Positive pwm_us lengthens S14 pulses. UI changes last only until restart.
 const double TEMP_OFFSET_PWM_US = 200.0;
 
-//Source: Servo_Calibration.xlsm, matching servo sheet, rows 3..21.
-//All tables were measured at 50 Hz; this is calibration data, not a PWM command.
+// Source: Servo_Calibration.xlsm, matching servo sheet, rows 3..21.
+// All tables were measured at 50 Hz; this is calibration data, not a PWM command.
 static const ServoCalibrationPoint S13_CALIBRATION[] = {
-    //a [deg], V [V], duty [%].
+    // a [deg], V [V], duty [%].
     {0.0, 0.095, 1.7},
     {10.0, 0.23, 2.3},
     {20.0, 0.38, 2.9},
@@ -47,9 +46,9 @@ static const ServoCalibrationPoint S13_CALIBRATION[] = {
     {180.0, 2.84, 11.4},
 };
 
-//S14 reaches 3.25 V: verify the installed range against the ADC range.
+// S14 reaches 3.25 V: verify the installed range against the ADC range.
 static const ServoCalibrationPoint S14_CALIBRATION[] = {
-    //a [deg], V [V], duty [%].
+    // a [deg], V [V], duty [%].
     {0.0, 0.1735, 1.8},
     {10.0, 0.332, 2.3},
     {20.0, 0.51, 2.9},
@@ -98,7 +97,7 @@ static const ServoCalibrationPoint S14_CALIBRATION[] = {
 // Servo 03 (S15)
 //! this data is from S15 even though its written S03
 static const ServoCalibrationPoint S03_CALIBRATION[] = {
-    //a [deg], V [V], duty [%].
+    // a [deg], V [V], duty [%].
     {0.0, 0.048, 1.8},
     {10.0, 0.194, 2.3},
     {20.0, 0.340, 2.8},
@@ -121,7 +120,7 @@ static const ServoCalibrationPoint S03_CALIBRATION[] = {
 };
 
 static const ServoCalibrationPoint S04_CALIBRATION[] = {
-    //a [deg], V [V], duty [%].
+    // a [deg], V [V], duty [%].
     {0.0, 0.05, 1.8},
     {10.0, 0.2, 2.3},
     {20.0, 0.34, 2.9},
@@ -144,7 +143,7 @@ static const ServoCalibrationPoint S04_CALIBRATION[] = {
 };
 
 static const ServoCalibrationPoint S05_CALIBRATION[] = {
-    //a [deg], V [V], duty [%].
+    // a [deg], V [V], duty [%].
     {0.0, 0.06, 1.8},
     {10.0, 0.19, 2.3},
     {20.0, 0.335, 2.8},
@@ -167,7 +166,7 @@ static const ServoCalibrationPoint S05_CALIBRATION[] = {
 };
 
 static const ServoCalibrationPoint S06_CALIBRATION[] = {
-    //a [deg], V [V], duty [%].
+    // a [deg], V [V], duty [%].
     {0.0, 0.04, 1.8},
     {10.0, 0.2, 2.3},
     {20.0, 0.32, 2.8},
@@ -190,7 +189,7 @@ static const ServoCalibrationPoint S06_CALIBRATION[] = {
 };
 
 static const ServoCalibrationPoint S07_CALIBRATION[] = {
-    //a [deg], V [V], duty [%].
+    // a [deg], V [V], duty [%].
     {0.0, 0.04, 1.8},
     {10.0, 0.2, 2.4},
     {20.0, 0.36, 2.9},
@@ -213,7 +212,7 @@ static const ServoCalibrationPoint S07_CALIBRATION[] = {
 };
 
 static const ServoCalibrationPoint S08_CALIBRATION[] = {
-    //a [deg], V [V], duty [%].
+    // a [deg], V [V], duty [%].
     {0.0, 0.04, 1.8},
     {10.0, 0.2, 2.3},
     {20.0, 0.34, 2.9},
@@ -236,7 +235,7 @@ static const ServoCalibrationPoint S08_CALIBRATION[] = {
 };
 
 static const ServoCalibrationPoint S09_CALIBRATION[] = {
-    //a [deg], V [V], duty [%].
+    // a [deg], V [V], duty [%].
     {0.0, 0.04, 1.8},
     {10.0, 0.2, 2.3},
     {20.0, 0.32, 2.8},
@@ -259,7 +258,7 @@ static const ServoCalibrationPoint S09_CALIBRATION[] = {
 };
 
 static const ServoCalibrationPoint S10_CALIBRATION[] = {
-    //a [deg], V [V], duty [%].
+    // a [deg], V [V], duty [%].
     {0.0, 0.04, 1.8},
     {10.0, 0.2, 2.3},
     {20.0, 0.32, 2.8},
@@ -282,7 +281,7 @@ static const ServoCalibrationPoint S10_CALIBRATION[] = {
 };
 
 static const ServoCalibrationPoint S11_CALIBRATION[] = {
-    //a [deg], V [V], duty [%].
+    // a [deg], V [V], duty [%].
     {0.0, 0.04, 1.8},
     {10.0, 0.2, 2.3},
     {20.0, 0.34, 2.9},
@@ -305,7 +304,7 @@ static const ServoCalibrationPoint S11_CALIBRATION[] = {
 };
 
 static const ServoCalibrationPoint S12_CALIBRATION[] = {
-    //a [deg], V [V], duty [%].
+    // a [deg], V [V], duty [%].
     {0.0, 0.04, 1.8},
     {10.0, 0.2, 2.3},
     {20.0, 0.34, 2.9},
@@ -327,70 +326,75 @@ static const ServoCalibrationPoint S12_CALIBRATION[] = {
     {180.0, 2.77, 11.4},
 };
 
-//Source: Servo number -_ leg to joint.xlsx; matches Servo Pins.xlsx.
+// Source: Servo number -_ leg to joint.xlsx; matches Servo Pins.xlsx.
 const ServoConfiguration ROBOT_SERVO_CONFIGURATION = {
     {
-        { //FL: hip roll, hip pitch, knee pitch.
+        {
+            // FL: hip roll, hip pitch, knee pitch.
             {"S13", {S13_CALIBRATION, sizeof(S13_CALIBRATION) / sizeof(S13_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS, {0.0, 0.0}},
             {"S14", {S14_CALIBRATION, sizeof(S14_CALIBRATION) / sizeof(S14_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS, {TEMP_OFFSET_FEEDBACK_V, TEMP_OFFSET_PWM_US}},
             {"S03", {S03_CALIBRATION, sizeof(S03_CALIBRATION) / sizeof(S03_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS, {0.0, 0.0}},
         },
-        { //FR: hip roll, hip pitch, knee pitch.
+        {
+            // FR: hip roll, hip pitch, knee pitch.
             {"S04", {S04_CALIBRATION, sizeof(S04_CALIBRATION) / sizeof(S04_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS, {0.0, 0.0}},
             {"S05", {S05_CALIBRATION, sizeof(S05_CALIBRATION) / sizeof(S05_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS, {0.0, 0.0}},
             {"S06", {S06_CALIBRATION, sizeof(S06_CALIBRATION) / sizeof(S06_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS, {0.0, 0.0}},
         },
-        { //RL: hip roll, hip pitch, knee pitch.
+        {
+            // RL: hip roll, hip pitch, knee pitch.
             {"S07", {S07_CALIBRATION, sizeof(S07_CALIBRATION) / sizeof(S07_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS, {0.0, 0.0}},
             {"S08", {S08_CALIBRATION, sizeof(S08_CALIBRATION) / sizeof(S08_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS, {0.0, 0.0}},
             {"S09", {S09_CALIBRATION, sizeof(S09_CALIBRATION) / sizeof(S09_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS, {0.0, 0.0}},
         },
-        { //RR: hip roll, hip pitch, knee pitch.
+        {
+            // RR: hip roll, hip pitch, knee pitch.
             {"S10", {S10_CALIBRATION, sizeof(S10_CALIBRATION) / sizeof(S10_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS, {0.0, 0.0}},
             {"S11", {S11_CALIBRATION, sizeof(S11_CALIBRATION) / sizeof(S11_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS, {0.0, 0.0}},
             {"S12", {S12_CALIBRATION, sizeof(S12_CALIBRATION) / sizeof(S12_CALIBRATION[0])}, UNCONFIGURED_MAPPING, UNCONFIGURED_LIMITS, {0.0, 0.0}},
         },
     },
-    50 //Frequency used for every PWM calibration table [Hz].
+    50 // Frequency used for every PWM calibration table [Hz].
 };
 
-//Confirmed clearances [physical servo deg]: {HOME, OTHER}, inward from each stop.
-//Rows FL/FR/RL/RR; columns hip roll, hip pitch, knee pitch.
+// Confirmed clearances [physical servo deg]: {HOME, OTHER}, inward from each stop.
+// Rows FL/FR/RL/RR; columns hip roll, hip pitch, knee pitch.
 const ServoJointClearance ROBOT_JOINT_CLEARANCES[LEG_COUNT][JOINT_COUNT] = {
-    {{10.0, 5.0}, {5.0, 5.0}, {5.0, 5.0}}, //FL.
-    {{10.0, 5.0}, {5.0, 5.0}, {5.0, 5.0}}, //FR.
-    {{10.0, 5.0}, {5.0, 5.0}, {5.0, 5.0}}, //RL.
-    {{10.0, 5.0}, {5.0, 5.0}, {5.0, 5.0}}  //RR.
+    {{10.0, 10.0}, {5.0, 5.0}, {5.0, 5.0}}, // FL.
+    {{10.0, 10.0}, {5.0, 5.0}, {5.0, 5.0}}, // FR.
+    {{10.0, 10.0}, {5.0, 5.0}, {5.0, 5.0}}, // RL.
+    {{10.0, 10.0}, {5.0, 5.0}, {5.0, 5.0}}  // RR.
 };
 
-//Subtracting dV from all table rows is equivalent to looking up V + dV.
+// Subtracting dV from all table rows is equivalent to looking up V + dV.
 int servo_configuration_angle_from_feedback(const ServoJointConfiguration *servo,
                                             double voltage_V, double *angle_deg)
 {
-    if (!servo || !isfinite(servo->temporary_offsets.feedback_V)
-        || !isfinite(voltage_V) || voltage_V < 0
-        || !servo_calibration_is_valid(&servo->feedback)) return 0;
+    if (!servo || !isfinite(servo->temporary_offsets.feedback_V) || !isfinite(voltage_V) || voltage_V < 0 || !servo_calibration_is_valid(&servo->feedback))
+        return 0;
     const ServoCalibrationPoint *p = servo->feedback.points;
     unsigned int last = servo->feedback.point_count - 1;
-    if (fmin(p[0].feedback_V, p[last].feedback_V) - servo->temporary_offsets.feedback_V < 0) return 0;
+    if (fmin(p[0].feedback_V, p[last].feedback_V) - servo->temporary_offsets.feedback_V < 0)
+        return 0;
     return servo_angle_from_feedback(&servo->feedback,
-        voltage_V + servo->temporary_offsets.feedback_V, angle_deg);
+                                     voltage_V + servo->temporary_offsets.feedback_V, angle_deg);
 }
 
-//Keep the final pulse within the original measured pulse range; never clamp it.
+// Keep the final pulse within the original measured pulse range; never clamp it.
 int servo_configuration_pulse_from_angle(const ServoJointConfiguration *servo,
-    double angle_deg, unsigned int frequency_hz, double *pulse_us)
+                                         double angle_deg, unsigned int frequency_hz, double *pulse_us)
 {
     double base;
-    if (!servo || !pulse_us || !isfinite(servo->temporary_offsets.pwm_us)
-        || !servo_pulse_from_angle(&servo->feedback, angle_deg, frequency_hz, &base)) return 0;
+    if (!servo || !pulse_us || !isfinite(servo->temporary_offsets.pwm_us) || !servo_pulse_from_angle(&servo->feedback, angle_deg, frequency_hz, &base))
+        return 0;
     const ServoCalibrationPoint *p = servo->feedback.points;
     unsigned int last = servo->feedback.point_count - 1;
     double scale = 10000.0 / frequency_hz;
     double low = fmin(p[0].pwm_duty_percent, p[last].pwm_duty_percent) * scale;
     double high = fmax(p[0].pwm_duty_percent, p[last].pwm_duty_percent) * scale;
     double corrected = base + servo->temporary_offsets.pwm_us;
-    if (!isfinite(corrected) || corrected < low || corrected > high) return 0;
+    if (!isfinite(corrected) || corrected < low || corrected > high)
+        return 0;
     *pulse_us = corrected;
     return 1;
 }
@@ -400,59 +404,62 @@ static void prepare_limits(ServoJointConfiguration *servo, double a_other,
 {
     double a_0 = servo->mapping.servo_home_deg;
     int s_a = servo->mapping.servo_away_sign;
-    if (!isfinite(clearance->home_deg) || !isfinite(clearance->other_deg)
-        || clearance->home_deg < 0 || clearance->other_deg < 0
-        || clearance->home_deg + clearance->other_deg >= fabs(a_other - a_0)) return;
+    if (!isfinite(clearance->home_deg) || !isfinite(clearance->other_deg) || clearance->home_deg < 0 || clearance->other_deg < 0 || clearance->home_deg + clearance->other_deg >= fabs(a_other - a_0))
+        return;
 
-    //Move inward from each labelled stop; HOME is not necessarily the minimum.
+    // Move inward from each labelled stop; HOME is not necessarily the minimum.
     double a_H = a_0 + s_a * clearance->home_deg;
     double a_O = a_other - s_a * clearance->other_deg;
     ServoJointLimits limits = {0, fmin(a_H, a_O), fmax(a_H, a_O), NAN, NAN};
     if (joint_limits_from_servo_limits(&servo->mapping, limits.servo_min_deg,
-        limits.servo_max_deg, &limits.joint_min_rad, &limits.joint_max_rad) != JOINT_MAPPING_OK) return;
+                                       limits.servo_max_deg, &limits.joint_min_rad, &limits.joint_max_rad) != JOINT_MAPPING_OK)
+        return;
     limits.available = 1;
     servo->limits = limits;
 }
 
-//Use the same corrected conversion for live feedback, HOME and OTHER.
+// Use the same corrected conversion for live feedback, HOME and OTHER.
 static int prepare_joint(ServoJointConfiguration *servo, int leg, int joint)
 {
     servo->mapping = UNCONFIGURED_MAPPING;
     servo->limits = UNCONFIGURED_LIMITS;
     const InstalledJointEndpoints *endpoints = &ROBOT_INSTALLED_ENDPOINTS[leg][joint];
     const JointCadReference *cad = &ROBOT_GEOMETRY.joint[leg][joint];
-    if (!servo->servo_id || !endpoints->servo_id
-        || strcmp(servo->servo_id, endpoints->servo_id) != 0
-        || !endpoints->home.recorded || !endpoints->other.recorded || !cad->verified) return 0;
+    if (!servo->servo_id || !endpoints->servo_id || strcmp(servo->servo_id, endpoints->servo_id) != 0 || !endpoints->home.recorded || !endpoints->other.recorded || !cad->verified)
+        return 0;
 
     double a_0, a_other;
-    if (!servo_configuration_angle_from_feedback(servo, endpoints->home.voltage_V, &a_0)
-        || !servo_configuration_angle_from_feedback(servo, endpoints->other.voltage_V, &a_other)) return 0;
+    if (!servo_configuration_angle_from_feedback(servo, endpoints->home.voltage_V, &a_0) || !servo_configuration_angle_from_feedback(servo, endpoints->other.voltage_V, &a_other))
+        return 0;
     if (joint_mapping_initialize(&servo->mapping, a_0, a_other,
-        cad->cad_home_rad, cad->model_home_rad, cad->cad_away_sign,
-        cad->model_away_sign, cad->servo_to_cad_ratio) != JOINT_MAPPING_OK) return 0;
+                                 cad->cad_home_rad, cad->model_home_rad, cad->cad_away_sign,
+                                 cad->model_away_sign, cad->servo_to_cad_ratio) != JOINT_MAPPING_OK)
+        return 0;
     prepare_limits(servo, a_other, &ROBOT_JOINT_CLEARANCES[leg][joint]);
     return 1;
 }
 
 unsigned int servo_configuration_prepare(ServoConfiguration *out)
 {
-    if (!out) return 0;
+    if (!out)
+        return 0;
     *out = ROBOT_SERVO_CONFIGURATION;
     unsigned int mapped = 0;
-    for (int leg = 0; leg < LEG_COUNT; leg++) for (int joint = 0; joint < JOINT_COUNT; joint++)
-        mapped += prepare_joint(&out->joint[leg][joint], leg, joint);
+    for (int leg = 0; leg < LEG_COUNT; leg++)
+        for (int joint = 0; joint < JOINT_COUNT; joint++)
+            mapped += prepare_joint(&out->joint[leg][joint], leg, joint);
     return mapped;
 }
 
-//Validate a candidate first, so rejected adjustments cannot partly change calibration.
+// Validate a candidate first, so rejected adjustments cannot partly change calibration.
 const char *servo_configuration_set_s14_offsets(ServoConfiguration *out,
-                                               double feedback_V, double pwm_us)
+                                                double feedback_V, double pwm_us)
 {
-    if (!out || !isfinite(feedback_V) || !isfinite(pwm_us)) return "OFFSETS_MUST_BE_FINITE";
+    if (!out || !isfinite(feedback_V) || !isfinite(pwm_us))
+        return "OFFSETS_MUST_BE_FINITE";
     ServoJointConfiguration candidate = out->joint[LEG_FL][JOINT_HIP_PITCH];
-    if (!candidate.servo_id || strcmp(candidate.servo_id, "S14") != 0
-        || !servo_calibration_is_valid(&candidate.feedback)) return "S14_TABLE_UNAVAILABLE";
+    if (!candidate.servo_id || strcmp(candidate.servo_id, "S14") != 0 || !servo_calibration_is_valid(&candidate.feedback))
+        return "S14_TABLE_UNAVAILABLE";
     const ServoCalibrationPoint *p = candidate.feedback.points;
     unsigned int last = candidate.feedback.point_count - 1;
     if (fmin(p[0].feedback_V, p[last].feedback_V) - feedback_V < 0)
@@ -462,9 +469,10 @@ const char *servo_configuration_set_s14_offsets(ServoConfiguration *out,
         return "OFFSET_INVALIDATES_HOME_OTHER_OR_LIMITS";
     double pulse;
     if (!servo_configuration_pulse_from_angle(&candidate, candidate.limits.servo_min_deg,
-            out->pwm_calibration_frequency_hz, &pulse)
-        || !servo_configuration_pulse_from_angle(&candidate, candidate.limits.servo_max_deg,
-            out->pwm_calibration_frequency_hz, &pulse)) return "OFFSET_EXCEEDS_CALIBRATED_PWM_RANGE";
+                                              out->pwm_calibration_frequency_hz, &pulse) ||
+        !servo_configuration_pulse_from_angle(&candidate, candidate.limits.servo_max_deg,
+                                              out->pwm_calibration_frequency_hz, &pulse))
+        return "OFFSET_EXCEEDS_CALIBRATED_PWM_RANGE";
     out->joint[LEG_FL][JOINT_HIP_PITCH] = candidate;
     return NULL;
 }

@@ -171,6 +171,7 @@ class TestCoordinatorContracts(unittest.TestCase):
                 "AUTONOMOUS_SEARCH",
                 "MANUAL_GOAL",
                 "MANUAL_TELEOP",
+                "SEQUENCE",
                 "FAULT_STOP",
             },
         )

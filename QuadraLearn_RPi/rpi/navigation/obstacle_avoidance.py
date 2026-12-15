@@ -96,6 +96,25 @@ class _BaseAvoidance:
     def __init__(self, config: Any) -> None:
         self._config = config
 
+    @staticmethod
+    def _wrap_pi(angle_rad: float) -> float:
+        return math.atan2(math.sin(angle_rad), math.cos(angle_rad))
+
+    def _compute_yaw_compensation(self, yaw_error_rad: float | None) -> float:
+        if (
+            not getattr(self._config, "enable_yaw_compensation", True)
+            or yaw_error_rad is None
+            or not math.isfinite(yaw_error_rad)
+        ):
+            return 0.0
+        err = self._wrap_pi(yaw_error_rad)
+        limit = min(
+            float(getattr(self._config, "max_yaw_correction_rad_s", 0.045)),
+            float(self._config.max_turn_rad_s),
+        )
+        raw = float(getattr(self._config, "yaw_kp", 0.5)) * err
+        return max(-limit, min(limit, raw))
+
     def _clamp_command(self, forward_m_s: float, turn_rad_s: float) -> AvoidanceCommand:
         fwd_raw = float(forward_m_s) if math.isfinite(forward_m_s) else 0.0
         turn_raw = float(turn_rad_s) if math.isfinite(turn_rad_s) else 0.0
@@ -142,6 +161,8 @@ class _BaseAvoidance:
         prev_heading: float | None,
         *,
         after_scan: bool = False,
+        straight_yaw_error: float | None = None,
+        allow_close_approach: bool = False,
     ) -> tuple[AvoidanceCommand, float | None] | None:
         raise NotImplementedError
 
@@ -165,6 +186,8 @@ class WalkStopTurnAvoidance(_BaseAvoidance):
         prev_heading: float | None,
         *,
         after_scan: bool = False,
+        straight_yaw_error: float | None = None,
+        allow_close_approach: bool = False,
     ) -> tuple[AvoidanceCommand, float | None] | None:
         del prev_heading
         r_hard = self._config.front_edge_offset_m + self._config.hard_stop_m
@@ -175,26 +198,33 @@ class WalkStopTurnAvoidance(_BaseAvoidance):
         if min_dist <= r_hard:
             return None
 
-        if after_scan and min_dist < max(r_hard, r_resume):
-            return None
-
-        if self._config.phase1_gradual_slowdown:
-            if min_dist >= r_stop:
+        if allow_close_approach:
+            if min_dist >= r_stop or r_stop <= r_hard:
                 forward_speed = self._config.max_forward_m_s
-            elif r_stop <= r_hard:
-                return None
             else:
                 scale = max(0.0, min(1.0, (min_dist - r_hard) / (r_stop - r_hard)))
                 forward_speed = self._config.max_forward_m_s * scale
         else:
-            if not after_scan and min_dist <= max(r_stop, r_hard):
+            if after_scan and min_dist < max(r_hard, r_resume):
                 return None
-            forward_speed = self._config.max_forward_m_s
+
+            if self._config.phase1_gradual_slowdown:
+                if min_dist >= r_stop:
+                    forward_speed = self._config.max_forward_m_s
+                elif r_stop <= r_hard:
+                    return None
+                else:
+                    scale = max(0.0, min(1.0, (min_dist - r_hard) / (r_stop - r_hard)))
+                    forward_speed = self._config.max_forward_m_s * scale
+            else:
+                if not after_scan and min_dist <= max(r_stop, r_hard):
+                    return None
+                forward_speed = self._config.max_forward_m_s
 
         if target_yaw is None or not math.isfinite(target_yaw):
-            turn_rad_s = 0.0
+            turn_rad_s = self._compute_yaw_compensation(straight_yaw_error)
         else:
-            wrapped_yaw = math.atan2(math.sin(target_yaw), math.cos(target_yaw))
+            wrapped_yaw = self._wrap_pi(target_yaw)
             align_tol_rad = math.radians(self._config.phase1_goal_align_tol_deg)
             turn_rad_s = self._config.phase1_kp_turn * wrapped_yaw
             if abs(wrapped_yaw) > align_tol_rad:
@@ -367,31 +397,36 @@ class VfhAvoidance(_BaseAvoidance):
         prev_heading: float | None,
         *,
         after_scan: bool = False,
+        straight_yaw_error: float | None = None,
+        allow_close_approach: bool = False,
     ) -> tuple[AvoidanceCommand, float | None] | None:
         del after_scan
-        if self._min_frontal_distance(point_cloud) <= (
-            self._config.front_edge_offset_m + self._config.hard_stop_m
-        ):
+        r_hard = self._config.front_edge_offset_m + self._config.hard_stop_m
+        if self._min_frontal_distance(point_cloud) <= r_hard:
             return None
 
         range_gated_xy = self._filter_range_gate(point_cloud)
         blocked = self._build_blocked_sectors(range_gated_xy)
         free_sectors = self._find_valid_free_sectors(blocked)
-        if not free_sectors:
-            return None
 
-        effective_target = (
-            0.0
-            if target_yaw is None or not math.isfinite(target_yaw)
-            else math.atan2(math.sin(target_yaw), math.cos(target_yaw))
-        )
-        best_heading = self._select_best_heading(
-            free_sectors, effective_target, prev_heading
+        is_straight = target_yaw is None or not math.isfinite(target_yaw)
+        effective_target = 0.0 if is_straight else self._wrap_pi(target_yaw)  # type: ignore[arg-type]
+
+        best_heading = (
+            self._select_best_heading(free_sectors, effective_target, prev_heading)
+            if free_sectors
+            else None
         )
         if best_heading is None:
+            if allow_close_approach:
+                cmd = self._compute_tapered_velocity(range_gated_xy, effective_target)
+                return cmd, effective_target
             return None
 
         cmd = self._compute_tapered_velocity(range_gated_xy, best_heading)
+        if is_straight and abs(best_heading) <= 1e-6:
+            turn_cmd = self._compute_yaw_compensation(straight_yaw_error)
+            cmd = self._clamp_command(cmd.forward_m_s, turn_cmd)
         return cmd, best_heading
 
     def plan_pivot(

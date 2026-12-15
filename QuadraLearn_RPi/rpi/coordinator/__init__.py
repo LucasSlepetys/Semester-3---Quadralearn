@@ -10,8 +10,10 @@ try:
         ManualTeleopConfig,
         ManualTeleopTask,
         SensorSnapshot,
+        SequenceTask,
         TaskOutcome,
         TaskStepResult,
+        build_routine_steps,
     )
 except ImportError:
     from rpi.coordinator.system_coordinator import (  # pyright: ignore[reportMissingImports]
@@ -25,8 +27,10 @@ except ImportError:
         ManualTeleopConfig,
         ManualTeleopTask,
         SensorSnapshot,
+        SequenceTask,
         TaskOutcome,
         TaskStepResult,
+        build_routine_steps,
     )
 
 __all__ = [
@@ -37,7 +41,9 @@ __all__ = [
     "ManualTeleopConfig",
     "ManualTeleopTask",
     "SensorSnapshot",
+    "SequenceTask",
     "SystemCoordinator",
     "TaskOutcome",
     "TaskStepResult",
+    "build_routine_steps",
 ]

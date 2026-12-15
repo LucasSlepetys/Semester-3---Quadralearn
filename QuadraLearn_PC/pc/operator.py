@@ -1,0 +1,176 @@
+"""Minimal HTTP operator client, command parser, status formatter, and REPL."""
+
+from __future__ import annotations
+
+import json, math, threading, urllib.error, urllib.request
+from typing import Any
+
+from .teleop_sender import PCTeleopSender, TeleopSenderConfig
+
+__all__ = ["OperatorClient", "format_status", "parse_command", "run_operator_repl"]
+
+_NO_ARG = {"help": "help", "status": "get_status", "prepare": "prepare", "floor": "confirm_on_floor", "start": "start", "pause": "pause", "stop": "pause", "home": "home_stop", "disable_pwm": "disable_pwm", "odom_reset": "odom_reset", "teleop": "teleop", "quit": "quit", "exit": "quit"}
+_GOAL = {"dist": ("distance_m", "f"), "deg": ("angle_rad", "rad"), "time": ("duration_s", "pos"), "odom": ("use_odometry", "bool"), "speed": ("speed_m_s", "pos"), "turn": ("turn_rad_s", "pos")}
+_DEMO = {"stand": ("stand_s", "pos"), "duration": ("duration_s", "pos"), "cycles": ("cycles", "int")}
+_HELP = "Commands: status | prepare | floor | start | pause | stop | home | disable_pwm | odom_reset | teleop | quit\n  auto [phase1|phase2] [yaw=on|off] | luna start|stop|angle <deg>\n  goal [dist=X] [deg=Y] [time=T] [odom=on|off] [speed=V] [turn=W] | demo r1|r2|r7 [stand=S] [cycles=N] [duration=T]"
+
+
+def _conv(raw: str, kind: str, name: str) -> Any:
+    if kind == "bool":
+        if raw.lower() in ("on", "off"):
+            return raw.lower() == "on"
+        raise ValueError(f"{name} must be on or off")
+    if kind == "int":
+        if (val := int(raw)) < 1:
+            raise ValueError(f"{name} must be >= 1")
+        return val
+    num = float(raw)
+    if not math.isfinite(num) or (kind == "pos" and num <= 0.0):
+        raise ValueError(f"{name} must be finite" + (" > 0" if kind == "pos" else ""))
+    return math.radians(num) if kind == "rad" else num
+
+
+class OperatorClient:
+    """Stdlib HTTP JSON client for the RPi CommandServer."""
+
+    def __init__(self, rpi_ip: str, cmd_port: int = 5007) -> None:
+        self.rpi_ip, self.cmd_port = rpi_ip.strip(), int(cmd_port)
+        self._base = f"http://{self.rpi_ip}:{self.cmd_port}"
+
+    def get_status(self, timeout_s: float = 5.0) -> dict[str, Any]:
+        try:
+            with urllib.request.urlopen(f"{self._base}/status", timeout=timeout_s) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+            return {"ok": False, "code": "COMM_ERROR", "message": str(exc)}
+
+    def send(self, cmd: str, params: dict[str, Any] | None = None, timeout_s: float | None = None) -> dict[str, Any]:
+        tout = (30.0 if cmd in ("prepare", "home_stop") else 5.0) if timeout_s is None else float(timeout_s)
+        req = urllib.request.Request(f"{self._base}/cmd", data=json.dumps({"cmd": cmd, "params": params or {}}, allow_nan=False).encode(), headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=tout) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                if isinstance(data := json.loads(exc.read().decode("utf-8")), dict):
+                    return {**data, "status": data.get("status", {})}
+            except (OSError, ValueError):
+                pass
+            return {"ok": False, "code": "COMM_ERROR", "message": str(exc), "status": {}}
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+            return {"ok": False, "code": "COMM_ERROR", "message": str(exc), "status": {}}
+
+
+def _parse_kv(tokens: list[str], spec: dict[str, tuple[str, str]], usage: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for tok in tokens:
+        k, sep, v = tok.partition("=")
+        if not sep or k.lower() not in spec:
+            raise ValueError(usage)
+        dst, kind = spec[k.lower()]
+        out[dst] = _conv(v, kind, k)
+    return out
+
+
+def parse_command(line: str) -> tuple[str, dict[str, Any]] | None:
+    """Parse one operator REPL line into (cmd, params) or None for blank lines."""
+    if not (parts := line.strip().split()):
+        return None
+    verb, rest = parts[0].lower(), parts[1:]
+    if verb in _NO_ARG:
+        if rest:
+            raise ValueError(f"Usage: {verb}")
+        return (_NO_ARG[verb], {})
+    if verb == "auto":
+        params: dict[str, Any] = {}
+        for tok in rest:
+            if (low := tok.lower()) in ("phase1", "phase2"):
+                params["avoidance_mode"] = low
+            elif low.startswith("yaw="):
+                params["yaw_comp"] = _conv(tok.split("=", 1)[1], "bool", "yaw")
+            else:
+                raise ValueError("Usage: auto [phase1|phase2] [yaw=on|off]")
+        return ("start_autonomous", params)
+    if verb == "goal":
+        return ("start_manual_goal", _parse_kv(rest, _GOAL, "Usage: goal [dist=X] [deg=Y] [time=T] [odom=on|off] [speed=V] [turn=W]"))
+    if verb == "demo":
+        if not rest or rest[0].lower() not in ("r1", "r2", "r7"):
+            raise ValueError("Usage: demo r1|r2|r7 [stand=S] [cycles=N] [duration=T]")
+        return ("run_routine", {"name": rest[0].lower(), **_parse_kv(rest[1:], _DEMO, "Usage: demo r1|r2|r7 [stand=S] [cycles=N] [duration=T]")})
+    if verb == "luna":
+        if rest in (["start"], ["stop"]):
+            return ("luna_start_sweep" if rest[0] == "start" else "luna_stop_sweep", {})
+        if len(rest) == 2 and rest[0].lower() == "angle":
+            return ("luna_set_angle", {"angle_rad": _conv(rest[1], "rad", "angle")})
+        raise ValueError("Usage: luna start|stop|angle <deg>")
+    raise ValueError(f"Unknown command {verb!r}. Type 'help' for commands.")
+
+
+def format_status(status: dict[str, Any]) -> str:
+    """Format an RPi /status dict into a compact 3-line summary."""
+    e, s, c, o = status.get("esp32") or {}, status.get("sensors") or {}, status.get("config") or {}, status.get("odom")
+    odom_s = f"({o['x']:+.2f}, {o['y']:+.2f}, {math.degrees(o['yaw']):+.1f}deg)" if isinstance(o, dict) else "--"
+    return (
+        f"Coord: {status.get('state', '--')} / {status.get('event', '--')} / nav={status.get('nav_state')} | {status.get('message', '')}\n"
+        f"ESP32: {e.get('locomotion_state')} prep={e.get('prepared')} floor={e.get('floor_confirmed')} start={e.get('start_active')} pwm={e.get('pwm_state')} odom={odom_s}\n"
+        f"Sensors: imu={s.get('imu')} odom={s.get('odom')} cam={s.get('camera')} luna={s.get('luna')} | Cfg: {c.get('avoidance_mode')} yaw={c.get('yaw_comp')} dry={c.get('dry_run')}"
+    )
+
+
+def _report(cmd: str, rep: dict[str, Any]) -> None:
+    print(f"[{'OK' if rep.get('ok') else 'ERR'} {rep.get('code')}] {rep.get('message')}")
+    if cmd in ("start_autonomous", "start_manual_goal", "start_teleop", "run_routine") and rep.get("ok") and (rep.get("status") or {}).get("esp32", {}).get("start_active") is False:
+        print("Note: ESP32 start_active is False; run 'start' to enable walking")
+
+
+def _run_teleop(client: OperatorClient, teleop_port: int) -> None:
+    _report("start_teleop", rep := client.send("start_teleop"))
+    if not rep.get("ok"):
+        return
+    sender = PCTeleopSender(TeleopSenderConfig(rpi_ip=client.rpi_ip, port=teleop_port))
+    try:
+        sender.start()
+        input("Teleop active (hold W/A/S/D). Press [Enter] or Ctrl+C to pause and return: ")
+    except (KeyboardInterrupt, EOFError, RuntimeError) as exc:
+        if isinstance(exc, RuntimeError):
+            print(f"Teleop error: {exc}")
+    finally:
+        sender.stop()
+        client.send("pause")
+
+
+def run_operator_repl(client: OperatorClient, *, teleop_port: int = 5006, start_in_teleop: bool = False, stop_event: threading.Event | None = None) -> None:
+    """Interactive PC operator REPL communicating with the RPi over HTTP."""
+    if start_in_teleop:
+        _run_teleop(client, teleop_port)
+    while stop_event is None or not stop_event.is_set():
+        try:
+            parsed = parse_command(input("robot> "))
+        except KeyboardInterrupt:
+            client.send("pause"); print("\nPaused in place."); continue
+        except EOFError:
+            break
+        except ValueError as exc:
+            print(exc); continue
+        if not parsed:
+            continue
+        cmd, params = parsed
+        if cmd == "quit":
+            break
+        if cmd == "help":
+            print(_HELP)
+        elif cmd == "teleop":
+            _run_teleop(client, teleop_port)
+        elif cmd == "get_status":
+            st = client.get_status()
+            print(f"[ERR {st.get('code')}] {st.get('message')}" if st.get("ok") is False else format_status(st))
+        elif cmd == "disable_pwm":
+            try:
+                ok = input("Robot on stand? Type YES to disable PWM: ").strip() == "YES"
+            except (KeyboardInterrupt, EOFError):
+                ok = False
+            _report(cmd, client.send(cmd, {"confirm_supported": True})) if ok else print("Cancelled.")
+        else:
+            _report(cmd, client.send(cmd, params))
+    if stop_event is not None:
+        stop_event.set()

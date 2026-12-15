@@ -271,6 +271,7 @@ class SystemState(Enum):
     AUTONOMOUS_SEARCH = "AUTONOMOUS_SEARCH"
     MANUAL_GOAL = "MANUAL_GOAL"
     MANUAL_TELEOP = "MANUAL_TELEOP"
+    SEQUENCE = "SEQUENCE"
     FAULT_STOP = "FAULT_STOP"
 
 
@@ -297,6 +298,7 @@ _ACTIVE_TARGET_STATES: frozenset[SystemState] = frozenset(
         SystemState.AUTONOMOUS_SEARCH,
         SystemState.MANUAL_GOAL,
         SystemState.MANUAL_TELEOP,
+        SystemState.SEQUENCE,
     }
 )
 
@@ -313,6 +315,11 @@ class TaskRequest:
     turn_rad_s: float | None = None
     use_odometry: bool = False
     timestamp: float = 0.0
+    duration_s: float | None = None
+    use_odom_yaw: bool | None = None
+    sequence_steps: tuple[dict[str, Any], ...] | None = None
+    sequence_repeat: int = 1
+    sequence_max_duration_s: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.action, TaskAction):
@@ -325,7 +332,7 @@ class TaskRequest:
             ):
                 raise ValueError(
                     "target_state for START must be one of "
-                    "AUTONOMOUS_SEARCH, MANUAL_GOAL, or MANUAL_TELEOP, "
+                    "AUTONOMOUS_SEARCH, MANUAL_GOAL, MANUAL_TELEOP, or SEQUENCE, "
                     f"got {self.target_state!r}"
                 )
             target: SystemState | None = self.target_state
@@ -356,6 +363,58 @@ class TaskRequest:
         use_odom = bool(self.use_odometry)
         ts = _to_finite_float(self.timestamp, "timestamp")
 
+        duration: float | None
+        if self.duration_s is not None:
+            duration = _to_finite_float(self.duration_s, "duration_s")
+            if duration <= 0.0:
+                raise ValueError(f"duration_s must be > 0, got {duration!r}")
+        else:
+            duration = None
+
+        use_yaw: bool | None
+        if self.use_odom_yaw is not None:
+            if not isinstance(self.use_odom_yaw, (bool, np.bool_)):
+                raise TypeError(
+                    f"use_odom_yaw must be a bool or None, got {self.use_odom_yaw!r}"
+                )
+            use_yaw = bool(self.use_odom_yaw)
+        else:
+            use_yaw = None
+
+        seq_steps: tuple[dict[str, Any], ...] | None
+        if self.sequence_steps is not None:
+            if not isinstance(self.sequence_steps, (tuple, list)):
+                raise TypeError(
+                    f"sequence_steps must be a tuple/list of dicts, got {type(self.sequence_steps).__name__}"
+                )
+            if any(not isinstance(step, dict) for step in self.sequence_steps):
+                raise TypeError("each entry in sequence_steps must be a dict")
+            seq_steps = tuple(dict(step) for step in self.sequence_steps)
+        else:
+            seq_steps = None
+
+        if isinstance(self.sequence_repeat, (bool, np.bool_)) or not isinstance(
+            self.sequence_repeat, (int, np.integer)
+        ):
+            raise TypeError(
+                f"sequence_repeat must be an int, got {self.sequence_repeat!r}"
+            )
+        seq_repeat = int(self.sequence_repeat)
+        if seq_repeat < 1:
+            raise ValueError(f"sequence_repeat must be >= 1, got {seq_repeat!r}")
+
+        seq_max_dur: float | None
+        if self.sequence_max_duration_s is not None:
+            seq_max_dur = _to_finite_float(
+                self.sequence_max_duration_s, "sequence_max_duration_s"
+            )
+            if seq_max_dur <= 0.0:
+                raise ValueError(
+                    f"sequence_max_duration_s must be > 0, got {seq_max_dur!r}"
+                )
+        else:
+            seq_max_dur = None
+
         object.__setattr__(self, "target_state", target)
         object.__setattr__(self, "distance_m", dist)
         object.__setattr__(self, "angle_rad", angle)
@@ -363,6 +422,11 @@ class TaskRequest:
         object.__setattr__(self, "turn_rad_s", turn)
         object.__setattr__(self, "use_odometry", use_odom)
         object.__setattr__(self, "timestamp", ts)
+        object.__setattr__(self, "duration_s", duration)
+        object.__setattr__(self, "use_odom_yaw", use_yaw)
+        object.__setattr__(self, "sequence_steps", seq_steps)
+        object.__setattr__(self, "sequence_repeat", seq_repeat)
+        object.__setattr__(self, "sequence_max_duration_s", seq_max_dur)
 
     @classmethod
     def stop(cls, timestamp: float = 0.0) -> TaskRequest:
@@ -379,6 +443,11 @@ class TaskRequest:
         turn_rad_s: float | None = None,
         use_odometry: bool = False,
         timestamp: float = 0.0,
+        duration_s: float | None = None,
+        use_odom_yaw: bool | None = None,
+        sequence_steps: tuple[dict[str, Any], ...] | None = None,
+        sequence_repeat: int = 1,
+        sequence_max_duration_s: float | None = None,
     ) -> TaskRequest:
         """Create a validated START request for an active system task."""
         return cls(
@@ -390,6 +459,11 @@ class TaskRequest:
             turn_rad_s=turn_rad_s,
             use_odometry=use_odometry,
             timestamp=timestamp,
+            duration_s=duration_s,
+            use_odom_yaw=use_odom_yaw,
+            sequence_steps=sequence_steps,
+            sequence_repeat=sequence_repeat,
+            sequence_max_duration_s=sequence_max_duration_s,
         )
 
 
