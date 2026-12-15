@@ -19,7 +19,13 @@ import sys
 import time
 from collections.abc import Sequence
 
-from .common import TestReporter, add_serial_args, prompt_enter
+from .common import (
+    TestReporter,
+    add_luna_arg,
+    add_serial_args,
+    prompt_enter,
+    prompt_enter_to_disable_pwm,
+)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -30,6 +36,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         )
     )
     add_serial_args(parser)
+    add_luna_arg(parser)
     parser.add_argument(
         "--poll-hz",
         type=float,
@@ -72,31 +79,16 @@ def _wait_for_odom(esp, timeout_s: float = 2.0):
     return None
 
 
-def _safe_interface_disable_pwm(esp, rep: TestReporter) -> None:
-    if sys.stdin.isatty():
-        try:
-            prompt_enter(
-                "Support the robot so it will not drop when servo PWM is disabled"
-            )
-        except KeyboardInterrupt:
-            rep.warn("Second Ctrl+C received; closing link WITHOUT disable_pwm.")
-            return
-    ok, code = esp.request_disable_pwm()
-    if ok:
-        rep.info(f"PWM disabled via Esp32Interface ({code}).")
-    else:
-        rep.warn(f"request_disable_pwm failed: code={code!r}")
-
-
 def _run(args: argparse.Namespace) -> int:
     from rpi.esp32_comm.esp32_interface import Esp32Interface, Esp32InterfaceConfig
 
     rep = TestReporter(
         "Stage 3 — Esp32Interface Thread, Tilt Signs & Serialized Commands"
     )
-    cfg = Esp32InterfaceConfig(poll_hz=args.poll_hz)
+    cfg = Esp32InterfaceConfig(poll_hz=args.poll_hz, enable_luna=args.enable_luna)
     esp = Esp32Interface.from_port(args.port, baud=args.baud, config=cfg)
     pwm_active = False
+    luna_sweeping = False
 
     try:
         # 1. Start polling thread
@@ -173,6 +165,43 @@ def _run(args: argparse.Namespace) -> int:
                 f"delta_roll={math.degrees(dr):+.1f} deg",
             )
 
+        # 3b. Optional TF-Luna sweep & LiDAR cloud check
+        if args.enable_luna:
+            rep.section("3b. TF-Luna Sweep & LiDAR Cloud Check (--enable-luna)")
+            ok, code = esp.request_luna_start_sweep()
+            rep.check("request_luna_start_sweep() succeeded", ok, f"code={code}")
+            if ok:
+                luna_sweeping = True
+                clouds = 0
+                total_pts = 0
+                prev_ts: float | None = None
+                monotonic_ok = True
+                t_end = time.monotonic() + 1.5
+                while time.monotonic() < t_end:
+                    cloud = esp.take_lidar_cloud()
+                    if cloud is not None:
+                        clouds += 1
+                        total_pts += len(cloud)
+                        if prev_ts is not None and cloud.timestamp < prev_ts:
+                            monotonic_ok = False
+                        pts_ts = cloud.timestamps
+                        for i in range(1, len(pts_ts)):
+                            if float(pts_ts[i]) < float(pts_ts[i - 1]):
+                                monotonic_ok = False
+                                break
+                        prev_ts = cloud.timestamp
+                    time.sleep(0.05)
+                rep.check(
+                    "take_lidar_cloud() received fresh clouds with monotonic timestamps",
+                    clouds > 0 and monotonic_ok,
+                    f"clouds={clouds}, points={total_pts}, monotonic={monotonic_ok}",
+                )
+                ok_s, code_s = esp.request_luna_stop_sweep()
+                luna_sweeping = False
+                rep.check(
+                    "request_luna_stop_sweep() succeeded", ok_s, f"code={code_s}"
+                )
+
         # 4. Optional floor odometry + serialized commands
         if args.floor:
             rep.section("4. Floor Odometry & Serialized Commands (--floor)")
@@ -220,20 +249,26 @@ def _run(args: argparse.Namespace) -> int:
                 f"code={code}, epoch {epoch_before} -> {esp.odom_reset_epoch}",
             )
 
-            _safe_interface_disable_pwm(esp, rep)
+            disabled = prompt_enter_to_disable_pwm(esp, rep, pwm_active=pwm_active)
             pwm_active = False
-            rep.check(
-                "get_odom() cleared to None after disable_pwm",
-                esp.get_odom() is None,
-            )
+            if disabled:
+                rep.check(
+                    "get_odom() cleared to None after disable_pwm",
+                    esp.get_odom() is None,
+                )
 
     except KeyboardInterrupt:
         rep.warn("Aborted by operator (Ctrl+C).")
     except Exception as exc:
         rep.check("Unhandled runtime exception", False, f"{type(exc).__name__}: {exc}")
     finally:
-        if pwm_active:
-            _safe_interface_disable_pwm(esp, rep)
+        if luna_sweeping and esp.is_healthy:
+            try:
+                ok_s, code_s = esp.request_luna_stop_sweep()
+                rep.info(f"request_luna_stop_sweep -> accepted={ok_s}, code={code_s}")
+            except (KeyboardInterrupt, Exception) as exc:
+                rep.warn(f"request_luna_stop_sweep failed during teardown: {exc}")
+        prompt_enter_to_disable_pwm(esp, rep, pwm_active=pwm_active)
         esp.stop()
         rep.info("Esp32Interface stopped cleanly.")
 

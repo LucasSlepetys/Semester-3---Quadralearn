@@ -16,7 +16,7 @@ import sys
 import time
 from collections.abc import Sequence
 
-from .common import TestReporter, add_serial_args, is_finite_number
+from .common import TestReporter, add_luna_arg, add_serial_args, is_finite_number
 
 MAX_SENSOR_AGE_US = 250_000
 EXPECTED_LEGS = ("FL", "FR", "RL", "RR")
@@ -30,6 +30,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         )
     )
     add_serial_args(parser)
+    add_luna_arg(parser)
     parser.add_argument(
         "--hold-s",
         type=float,
@@ -264,6 +265,45 @@ def _run(args: argparse.Namespace) -> int:
             else:
                 rep.info(
                     "Robot is already confirmed on floor; skipping off-floor rejection check."
+                )
+
+        if args.enable_luna:
+            rep.section("6. TF-Luna Snapshot (luna/get_snapshot)")
+            rep.check(
+                "TF-Luna route registered in firmware",
+                isinstance(services, list) and "luna/get_snapshot" in services,
+                f"read_services={services}",
+            )
+            t0 = time.monotonic()
+            luna_reply = client.request("luna", "get_snapshot", {})
+            rtt_ms = (time.monotonic() - t0) * 1000.0
+            luna_ok = bool(luna_reply.get("accepted")) and isinstance(
+                luna_reply.get("data"), dict
+            )
+            rep.check(
+                "luna/get_snapshot accepted",
+                luna_ok,
+                f"code={luna_reply.get('code')}, rtt={rtt_ms:.1f} ms",
+            )
+            if luna_ok:
+                ldata = luna_reply["data"]
+                qual = ldata.get("quality")
+                age_us = ldata.get("age_us")
+                pts = ldata.get("points_xy_m")
+                n_pts = len(pts) if isinstance(pts, list) else -1
+                rep.info(
+                    f"luna snapshot: rtt={rtt_ms:.1f} ms, quality={qual!r}, "
+                    f"status={ldata.get('status')!r}, age_us={age_us!r}, "
+                    f"servo_angle_rad={ldata.get('servo_angle_rad')!r}, "
+                    f"sweeping={ldata.get('sweeping')!r}, points={n_pts}"
+                )
+                rep.check(
+                    "TF-Luna snapshot VALID and fresh (<= 250 ms)",
+                    qual == "VALID"
+                    and isinstance(age_us, int)
+                    and not isinstance(age_us, bool)
+                    and 0 <= age_us <= MAX_SENSOR_AGE_US,
+                    f"quality={qual!r}, age_us={age_us!r}",
                 )
 
     except KeyboardInterrupt:

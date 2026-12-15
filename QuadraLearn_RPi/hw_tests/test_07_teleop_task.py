@@ -19,7 +19,15 @@ import sys
 import time
 from collections.abc import Sequence
 
-from .common import TestReporter, add_serial_args, prompt_enter
+from .common import (
+    TestReporter,
+    add_home_on_exit_arg,
+    add_luna_arg,
+    add_serial_args,
+    prompt_enter,
+    prompt_enter_to_disable_pwm,
+    safe_stop_motion_interface,
+)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -30,6 +38,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         )
     )
     add_serial_args(parser)
+    add_luna_arg(parser)
+    add_home_on_exit_arg(parser)
     parser.add_argument(
         "--teleop-port",
         type=int,
@@ -85,37 +95,6 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def _safe_interface_teardown(
-    esp, rep: TestReporter, *, walking: bool, pwm: bool
-) -> None:
-    if walking:
-        try:
-            ok, code = esp.request_stop(wait=True, timeout_s=15.0)
-            rep.info(f"request_stop -> accepted={ok}, code={code}")
-        except KeyboardInterrupt:
-            rep.warn("Second Ctrl+C during request_stop; continuing teardown.")
-        except Exception as exc:
-            rep.warn(f"request_stop failed during teardown: {exc}")
-    if pwm:
-        if sys.stdin.isatty():
-            try:
-                prompt_enter("Support robot before disabling servo PWM")
-                ok, code = esp.request_disable_pwm()
-                rep.info(f"request_disable_pwm -> accepted={ok}, code={code}")
-            except KeyboardInterrupt:
-                rep.warn("Second Ctrl+C received; closing without disable_pwm.")
-            except Exception as exc:
-                rep.warn(f"request_disable_pwm failed during teardown: {exc}")
-        else:
-            try:
-                ok, code = esp.request_disable_pwm()
-                rep.info(f"request_disable_pwm -> accepted={ok}, code={code}")
-            except KeyboardInterrupt:
-                rep.warn("Second Ctrl+C received; closing without disable_pwm.")
-            except Exception as exc:
-                rep.warn(f"request_disable_pwm failed during teardown: {exc}")
-
-
 def _run(args: argparse.Namespace) -> int:
     from rpi.contracts import GoalObservation, PointCloud, SystemState, TaskRequest
     from rpi.coordinator import (
@@ -124,7 +103,7 @@ def _run(args: argparse.Namespace) -> int:
         SensorSnapshot,
         SystemCoordinator,
     )
-    from rpi.esp32_comm.esp32_interface import Esp32Interface
+    from rpi.esp32_comm.esp32_interface import Esp32Interface, Esp32InterfaceConfig
     from rpi.pc_comm.telemetry_sender import RPiWifiSender, SenderConfig
     from rpi.pc_comm.teleop_receiver import RPiTeleopReceiver, TeleopReceiverConfig
 
@@ -132,7 +111,11 @@ def _run(args: argparse.Namespace) -> int:
         "Stage 7 — ManualTeleopTask via SystemCoordinator"
         + (" [DRY-RUN]" if args.dry_run else "")
     )
-    esp = Esp32Interface.from_port(args.port, baud=args.baud)
+    esp = Esp32Interface.from_port(
+        args.port,
+        baud=args.baud,
+        config=Esp32InterfaceConfig(enable_luna=args.enable_luna),
+    )
     receiver = RPiTeleopReceiver(TeleopReceiverConfig(port=args.teleop_port))
     teleop_task = ManualTeleopTask(
         receiver=receiver,
@@ -155,6 +138,7 @@ def _run(args: argparse.Namespace) -> int:
     period_s = 1.0 / args.hz
     pwm_active = False
     walking_active = False
+    luna_sweeping = False
     nonzero_ticks = 0
     zero_after_motion = False
 
@@ -195,6 +179,11 @@ def _run(args: argparse.Namespace) -> int:
             sender.connect()
             rep.info(f"Telemetry streaming to {args.pc_ip}:{args.telemetry_port}")
 
+        if args.enable_luna:
+            ok, code = esp.request_luna_start_sweep()
+            rep.check("luna/start_sweep accepted", ok, f"code={code}")
+            luna_sweeping = ok
+
         rep.section("2. Live Keyboard Teleoperation (Ctrl+C to stop)")
         rep.info(
             f"Listening for PC teleop keys on UDP port {args.teleop_port}.\n"
@@ -213,6 +202,7 @@ def _run(args: argparse.Namespace) -> int:
                 t_now=t_now,
                 camera_cloud=PointCloud.empty(t_now),
                 goal_obs=GoalObservation.not_detected(t_now),
+                lidar_cloud=esp.take_lidar_cloud() if args.enable_luna else None,
                 odom_pose=odom,
             )
             cmd, status = coordinator.step(sensors, pending_request=pending)
@@ -278,7 +268,14 @@ def _run(args: argparse.Namespace) -> int:
         coordinator.shutdown()
         if sender is not None:
             sender.close()
-        _safe_interface_teardown(esp, rep, walking=walking_active, pwm=pwm_active)
+        safe_stop_motion_interface(
+            esp,
+            rep,
+            walking=walking_active,
+            home_on_exit=args.home_on_exit,
+            luna_active=luna_sweeping,
+        )
+        prompt_enter_to_disable_pwm(esp, rep, pwm_active=pwm_active)
         esp.stop()
         rep.info("All interfaces stopped cleanly.")
 

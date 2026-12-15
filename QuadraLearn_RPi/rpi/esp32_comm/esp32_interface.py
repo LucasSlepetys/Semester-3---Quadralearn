@@ -571,6 +571,67 @@ class Esp32Interface:
         pending = self._send_command("locomotion", "start", {}, timeout_s=timeout_s)
         return (pending.accepted, pending.code)
 
+    def request_pause_in_place(
+        self,
+        wait_landing: bool = True,
+        timeout_s: float = 2.0,
+        request_timeout_s: float = 2.0,
+    ) -> tuple[bool, str]:
+        """Zero motion and wait for swing landing without sending stop or disable_pwm."""
+        ok, code = self.request_set_motion(0.0, 0.0, timeout_s=request_timeout_s)
+        if not ok:
+            return (False, code)
+        if not wait_landing:
+            return (True, "PAUSED_IN_PLACE")
+
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        settled_states = (
+            "STATE_STANDING",
+            "STATE_DISABLED",
+            "STATE_IDLE",
+            "STATE_WAITING_FOR_FLOOR",
+            "STATE_FAULT_HOLD",
+        )
+        while True:
+            if self._stop.is_set():
+                return (False, "STOPPED")
+            if not self.is_healthy:
+                return (False, "LINK_LOST")
+
+            status_pair = self.get_locomotion_status()
+            if status_pair is not None:
+                status, _ = status_pair
+                state = status.get("state")
+                req = status.get("requested_motion")
+                stale_walking = (
+                    state == "STATE_WALKING"
+                    and isinstance(req, dict)
+                    and (
+                        ((fwd := _to_finite_float(req.get("forward_m_s"))) is not None and fwd != 0.0)
+                        or ((yaw := _to_finite_float(req.get("yaw_rate_rad_s"))) is not None and yaw != 0.0)
+                    )
+                )
+                if not stale_walking:
+                    if state in settled_states or status.get("start_active") is False:
+                        return (True, "PAUSED_IN_PLACE")
+                    legs = status.get("leg")
+                    leg_iter = (
+                        legs.values()
+                        if isinstance(legs, dict) and len(legs) == 4
+                        else (legs if isinstance(legs, list) and len(legs) == 4 else None)
+                    )
+                    if leg_iter is not None and all(
+                        isinstance(leg, dict)
+                        and leg.get("phase") in ("STANCE", "PHASE_STANCE")
+                        for leg in leg_iter
+                    ):
+                        return (True, "PAUSED_IN_PLACE")
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return (True, "PAUSE_SENT_LANDING_TIMEOUT")
+            self._stop.wait(min(0.02, remaining))
+
     def request_stop(
         self,
         wait: bool = True,

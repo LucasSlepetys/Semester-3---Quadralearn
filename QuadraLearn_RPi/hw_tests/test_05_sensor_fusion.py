@@ -16,7 +16,13 @@ import sys
 import time
 from collections.abc import Sequence
 
-from .common import TestReporter, add_serial_args, prompt_enter
+from .common import (
+    TestReporter,
+    add_luna_arg,
+    add_serial_args,
+    prompt_enter,
+    prompt_enter_to_disable_pwm,
+)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -27,6 +33,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         )
     )
     add_serial_args(parser)
+    add_luna_arg(parser)
     parser.add_argument(
         "--pc-ip",
         type=str,
@@ -64,8 +71,8 @@ def _send_packet(sender, packet) -> None:
 
 
 def _run(args: argparse.Namespace) -> int:
-    from rpi.contracts import MotionCommand, NavState, TelemetryPacket
-    from rpi.esp32_comm.esp32_interface import Esp32Interface
+    from rpi.contracts import MotionCommand, NavState, PointTag, TelemetryPacket
+    from rpi.esp32_comm.esp32_interface import Esp32Interface, Esp32InterfaceConfig
     from rpi.pc_comm.telemetry_sender import RPiWifiSender, SenderConfig
     from rpi.point_memory.point_cloud_memory import (
         ObstacleMemory,
@@ -76,7 +83,11 @@ def _run(args: argparse.Namespace) -> int:
     rep = TestReporter(
         "Stage 5 — Full Sensor Fusion (ESP32 + Camera + Memory + PC Vis)"
     )
-    esp = Esp32Interface.from_port(args.port, baud=args.baud)
+    esp = Esp32Interface.from_port(
+        args.port,
+        baud=args.baud,
+        config=Esp32InterfaceConfig(enable_luna=args.enable_luna),
+    )
     cam = CameraInterface(target_hz=args.hz, imu_provider=esp.get_tilt_rad)
     memory = ObstacleMemory(ObstacleMemoryConfig(odometry_shifting=args.floor))
     sender = (
@@ -87,6 +98,7 @@ def _run(args: argparse.Namespace) -> int:
 
     period_s = 1.0 / args.hz
     pwm_active = False
+    luna_sweeping = False
     last_print = 0.0
 
     try:
@@ -123,6 +135,11 @@ def _run(args: argparse.Namespace) -> int:
                 f"{args.pc_ip}:{args.telemetry_port}",
             )
 
+        if args.enable_luna:
+            ok, code = esp.request_luna_start_sweep()
+            rep.check("luna/start_sweep accepted", ok, f"code={code}")
+            luna_sweeping = ok
+
         rep.section("2. Live Fusion Loop (Ctrl+C to stop)")
         rep.info(
             "Verify on PC visualizer: tilting the robot keeps projected red-tape/ArUco "
@@ -134,10 +151,12 @@ def _run(args: argparse.Namespace) -> int:
             t_now = time.monotonic()
             goal_obs, cam_cloud = cam.get_latest()
             odom = esp.get_odom() if args.floor else None
+            lidar_cloud = esp.take_lidar_cloud() if args.enable_luna else None
             active_cloud = memory.update(
                 t_now=t_now,
                 odom_pose=odom,
                 camera_points=cam_cloud,
+                lidar_points=lidar_cloud,
             )
 
             if sender is not None:
@@ -162,10 +181,15 @@ def _run(args: argparse.Namespace) -> int:
                     if goal_obs.detected
                     else "none"
                 )
+                obs_str = (
+                    f" | obs_pts={int((active_cloud.tags == PointTag.OBSTACLE).sum())}"
+                    if args.enable_luna
+                    else ""
+                )
                 rep.info(
                     f"healthy={esp.is_healthy} | tilt=({math.degrees(roll):+.1f}, "
                     f"{math.degrees(pitch):+.1f}) deg | odom={odom_str} | "
-                    f"mem_pts={len(active_cloud)} | goal={goal_str}"
+                    f"mem_pts={len(active_cloud)}{obs_str} | goal={goal_str}"
                 )
 
             sleep_s = period_s - (time.monotonic() - t_now)
@@ -181,15 +205,13 @@ def _run(args: argparse.Namespace) -> int:
         cam.stop()
         if sender is not None:
             sender.close()
-        if pwm_active:
-            if sys.stdin.isatty():
-                try:
-                    prompt_enter("Support robot before disabling servo PWM")
-                    esp.request_disable_pwm()
-                except KeyboardInterrupt:
-                    rep.warn("Second Ctrl+C; closing without disable_pwm.")
-            else:
-                esp.request_disable_pwm()
+        if luna_sweeping and esp.is_healthy:
+            try:
+                ok_s, code_s = esp.request_luna_stop_sweep()
+                rep.info(f"request_luna_stop_sweep -> accepted={ok_s}, code={code_s}")
+            except (KeyboardInterrupt, Exception) as exc:
+                rep.warn(f"request_luna_stop_sweep failed during teardown: {exc}")
+        prompt_enter_to_disable_pwm(esp, rep, pwm_active=pwm_active)
         esp.stop()
         rep.info("All interfaces stopped cleanly.")
 

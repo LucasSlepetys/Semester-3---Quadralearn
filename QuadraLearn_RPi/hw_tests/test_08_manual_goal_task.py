@@ -22,7 +22,15 @@ import sys
 import time
 from collections.abc import Sequence
 
-from .common import TestReporter, add_serial_args, prompt_enter
+from .common import (
+    TestReporter,
+    add_home_on_exit_arg,
+    add_luna_arg,
+    add_serial_args,
+    prompt_enter,
+    prompt_enter_to_disable_pwm,
+    safe_stop_motion_interface,
+)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -33,6 +41,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         )
     )
     add_serial_args(parser)
+    add_luna_arg(parser)
+    add_home_on_exit_arg(parser)
     parser.add_argument(
         "--distance",
         type=float,
@@ -131,7 +141,7 @@ def _run(args: argparse.Namespace) -> int:
         SensorSnapshot,
         SystemCoordinator,
     )
-    from rpi.esp32_comm.esp32_interface import Esp32Interface
+    from rpi.esp32_comm.esp32_interface import Esp32Interface, Esp32InterfaceConfig
     from rpi.pc_comm.telemetry_sender import RPiWifiSender, SenderConfig
 
     use_odom = not args.open_loop
@@ -142,7 +152,11 @@ def _run(args: argparse.Namespace) -> int:
         f"Stage 8 — ManualGoalTask ({mode_tag})"
         + (" [DRY-RUN]" if args.dry_run else "")
     )
-    esp = Esp32Interface.from_port(args.port, baud=args.baud)
+    esp = Esp32Interface.from_port(
+        args.port,
+        baud=args.baud,
+        config=Esp32InterfaceConfig(enable_luna=args.enable_luna),
+    )
     goal_task = ManualGoalTask(
         config=ManualGoalConfig(
             default_speed_m_s=args.speed,
@@ -163,6 +177,7 @@ def _run(args: argparse.Namespace) -> int:
     period_s = 1.0 / args.hz
     pwm_active = False
     walking_active = False
+    luna_sweeping = False
 
     try:
         rep.section("1. Connect, Prepare & Reset Odometry")
@@ -212,6 +227,11 @@ def _run(args: argparse.Namespace) -> int:
         if sender is not None:
             sender.connect()
 
+        if args.enable_luna:
+            ok, code = esp.request_luna_start_sweep()
+            rep.check("luna/start_sweep accepted", ok, f"code={code}")
+            luna_sweeping = ok
+
         rep.section(
             f"2. Executing Goal: dist={args.distance:+.2f} m, "
             f"angle={args.angle_deg:+.1f} deg ({mode_tag})"
@@ -245,6 +265,7 @@ def _run(args: argparse.Namespace) -> int:
                 t_now=t_now,
                 camera_cloud=PointCloud.empty(t_now),
                 goal_obs=GoalObservation.not_detected(t_now),
+                lidar_cloud=esp.take_lidar_cloud() if args.enable_luna else None,
                 odom_pose=odom,
             )
             cmd, status = coordinator.step(sensors, pending_request=pending)
@@ -296,10 +317,16 @@ def _run(args: argparse.Namespace) -> int:
             if sleep_s > 0.0:
                 time.sleep(sleep_s)
 
-        if walking_active:
-            ok, code = esp.request_stop(wait=True, timeout_s=15.0)
-            rep.info(f"Post-goal request_stop -> accepted={ok}, code={code}")
+        if walking_active or luna_sweeping:
+            safe_stop_motion_interface(
+                esp,
+                rep,
+                walking=walking_active,
+                home_on_exit=args.home_on_exit,
+                luna_active=luna_sweeping,
+            )
             walking_active = False
+            luna_sweeping = False
 
         time.sleep(0.2)
         end_odom = esp.get_odom()
@@ -326,32 +353,14 @@ def _run(args: argparse.Namespace) -> int:
         coordinator.shutdown()
         if sender is not None:
             sender.close()
-        if walking_active:
-            try:
-                ok, code = esp.request_stop(wait=True, timeout_s=15.0)
-                rep.info(f"request_stop -> accepted={ok}, code={code}")
-            except KeyboardInterrupt:
-                rep.warn("Second Ctrl+C during request_stop; continuing teardown.")
-            except Exception as exc:
-                rep.warn(f"request_stop failed during teardown: {exc}")
-        if pwm_active:
-            if sys.stdin.isatty():
-                try:
-                    prompt_enter("Support robot before disabling servo PWM")
-                    ok, code = esp.request_disable_pwm()
-                    rep.info(f"request_disable_pwm -> accepted={ok}, code={code}")
-                except KeyboardInterrupt:
-                    rep.warn("Second Ctrl+C; closing without disable_pwm.")
-                except Exception as exc:
-                    rep.warn(f"request_disable_pwm failed during teardown: {exc}")
-            else:
-                try:
-                    ok, code = esp.request_disable_pwm()
-                    rep.info(f"request_disable_pwm -> accepted={ok}, code={code}")
-                except KeyboardInterrupt:
-                    rep.warn("Second Ctrl+C; closing without disable_pwm.")
-                except Exception as exc:
-                    rep.warn(f"request_disable_pwm failed during teardown: {exc}")
+        safe_stop_motion_interface(
+            esp,
+            rep,
+            walking=walking_active,
+            home_on_exit=args.home_on_exit,
+            luna_active=luna_sweeping,
+        )
+        prompt_enter_to_disable_pwm(esp, rep, pwm_active=pwm_active)
         esp.stop()
         rep.info("All interfaces stopped cleanly.")
 

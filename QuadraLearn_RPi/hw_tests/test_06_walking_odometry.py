@@ -22,10 +22,12 @@ from typing import Any
 
 from .common import (
     TestReporter,
+    add_home_on_exit_arg,
     add_serial_args,
     is_finite_number,
     prompt_enter,
-    safe_disable_pwm,
+    prompt_enter_to_disable_pwm,
+    safe_pause_in_place_client,
 )
 
 MAX_SENSOR_AGE_US = 250_000
@@ -39,6 +41,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         )
     )
     add_serial_args(parser)
+    add_home_on_exit_arg(parser)
     parser.add_argument(
         "--speed",
         type=float,
@@ -162,6 +165,7 @@ def _run_segment(
     forward_m_s: float,
     yaw_rate_rad_s: float,
     duration_s: float,
+    home_on_exit: bool = False,
 ) -> dict[str, Any] | None:
     rep.section(label)
     reset_reply = client.request("odometry", "reset", {})
@@ -236,7 +240,10 @@ def _run_segment(
 
             time.sleep(0.08)
     finally:
-        _safe_stop_walking(client, rep)
+        if home_on_exit:
+            _safe_stop_walking(client, rep)
+        else:
+            safe_pause_in_place_client(client, rep)
 
     # Read one settled post-stop odometry snapshot
     time.sleep(0.2)
@@ -355,6 +362,7 @@ def _run(args: argparse.Namespace) -> int:
                 forward_m_s=args.speed,
                 yaw_rate_rad_s=0.0,
                 duration_s=args.walk_s,
+                home_on_exit=args.home_on_exit,
             )
             if pose is not None:
                 x_m = float(pose["x_m"])
@@ -392,6 +400,7 @@ def _run(args: argparse.Namespace) -> int:
                 forward_m_s=0.0,
                 yaw_rate_rad_s=args.turn_rate,
                 duration_s=args.turn_s,
+                home_on_exit=args.home_on_exit,
             )
             if pose is not None:
                 yaw_rad = float(pose["yaw_rad"])
@@ -419,13 +428,11 @@ def _run(args: argparse.Namespace) -> int:
         rep.check("Unhandled runtime exception", False, f"{type(exc).__name__}: {exc}")
     finally:
         if pwm_active:
-            _safe_stop_walking(client, rep)
-            try:
-                safe_disable_pwm(client, rep, prompt_operator=True)
-            except KeyboardInterrupt:
-                rep.warn("Second Ctrl+C during disable_pwm; closing link.")
-            except Exception as exc:
-                rep.warn(f"safe_disable_pwm failed: {exc}")
+            if args.home_on_exit:
+                _safe_stop_walking(client, rep)
+            else:
+                safe_pause_in_place_client(client, rep)
+            prompt_enter_to_disable_pwm(client, rep, pwm_active=pwm_active)
         client.close()
         rep.info("Serial link closed.")
 

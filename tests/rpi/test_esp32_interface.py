@@ -1333,6 +1333,112 @@ class TestEsp32Interface(unittest.TestCase):
             self.assertTrue(fake.wait_for_imu_polls(2))
             self.assertEqual(fake.requests_for("luna", "start_sweep"), [])
 
+    def test_request_pause_in_place_waits_for_landing_without_stop_or_disable_pwm(
+        self,
+    ) -> None:
+        fake = FakeRobotClient()
+        clock = FakeClock(1500.0)
+        cfg = Esp32InterfaceConfig(
+            poll_hz=200.0, enable_imu=True, enable_odometry=False
+        )
+        # Stale pre-zero walking status (non-zero requested_motion) must be ignored even if legs are STANCE.
+        fake._status = {
+            "state": "STATE_WALKING",
+            "start_active": True,
+            "requested_motion": {"forward_m_s": 0.015, "yaw_rate_rad_s": 0.0},
+            "leg": {
+                k: {"phase": "STANCE"} for k in ("FL", "FR", "RL", "RR")
+            },
+        }
+
+        def _land_after_zero() -> None:
+            self.assertTrue(fake.wait_for_motion_count(1, timeout_s=1.0))
+            with fake._lock:
+                fake._status = {
+                    "state": "STATE_WALKING",
+                    "start_active": True,
+                    "requested_motion": {"forward_m_s": 0.0, "yaw_rate_rad_s": 0.0},
+                    "leg": {
+                        "FL": {"phase": "SWING"},
+                        "FR": {"phase": "STANCE"},
+                        "RL": {"phase": "STANCE"},
+                        "RR": {"phase": "STANCE"},
+                    },
+                }
+            time.sleep(0.03)
+            with fake._lock:
+                fake._status = {
+                    "state": "STATE_WALKING",
+                    "start_active": True,
+                    "requested_motion": {"forward_m_s": 0.0, "yaw_rate_rad_s": 0.0},
+                    "leg": {
+                        k: {"phase": "STANCE"} for k in ("FL", "FR", "RL", "RR")
+                    },
+                }
+
+        with Esp32Interface(fake, config=cfg, clock=clock) as esp:
+            lander = threading.Thread(target=_land_after_zero, daemon=True)
+            lander.start()
+            ok, code = esp.request_pause_in_place(wait_landing=True, timeout_s=1.0)
+            lander.join(timeout=1.0)
+            self.assertEqual((ok, code), (True, "PAUSED_IN_PLACE"))
+
+            with fake._lock:
+                fake._status = {"state": "STATE_STANDING", "start_active": True}
+            self.assertEqual(
+                esp.request_pause_in_place(wait_landing=True, timeout_s=0.5),
+                (True, "PAUSED_IN_PLACE"),
+            )
+
+            self.assertEqual(
+                fake.motion_calls[0],
+                {"forward_m_s": 0.0, "yaw_rate_rad_s": 0.0},
+            )
+            self.assertEqual(fake.requests_for("locomotion", "stop"), [])
+            self.assertEqual(fake.requests_for("locomotion", "disable_pwm"), [])
+
+    def test_request_pause_in_place_landing_timeout_when_still_walking(self) -> None:
+        fake = FakeRobotClient()
+        clock = FakeClock(1600.0)
+        cfg = Esp32InterfaceConfig(
+            poll_hz=200.0, enable_imu=True, enable_odometry=False
+        )
+        fake._status = {
+            "state": "STATE_WALKING",
+            "start_active": True,
+            "requested_motion": {"forward_m_s": 0.0, "yaw_rate_rad_s": 0.0},
+            "leg": {
+                "FL": {"phase": "SWING"},
+                "FR": {"phase": "STANCE"},
+                "RL": {"phase": "STANCE"},
+                "RR": {"phase": "STANCE"},
+            },
+        }
+        with Esp32Interface(fake, config=cfg, clock=clock) as esp:
+            ok, code = esp.request_pause_in_place(wait_landing=True, timeout_s=0.05)
+            self.assertEqual((ok, code), (True, "PAUSE_SENT_LANDING_TIMEOUT"))
+            self.assertEqual(
+                fake.motion_calls[-1],
+                {"forward_m_s": 0.0, "yaw_rate_rad_s": 0.0},
+            )
+            self.assertEqual(fake.requests_for("locomotion", "stop"), [])
+            self.assertEqual(fake.requests_for("locomotion", "disable_pwm"), [])
+
+    def test_request_pause_in_place_propagates_set_motion_rejection(self) -> None:
+        fake = FakeRobotClient()
+        clock = FakeClock(1700.0)
+        cfg = Esp32InterfaceConfig(
+            poll_hz=200.0, enable_imu=True, enable_odometry=False
+        )
+        fake.set_motion_reply = (False, "LOCO_NOT_ALLOWED")
+        with Esp32Interface(fake, config=cfg, clock=clock) as esp:
+            self.assertEqual(
+                esp.request_pause_in_place(wait_landing=True, timeout_s=0.5),
+                (False, "LOCO_NOT_ALLOWED"),
+            )
+            self.assertEqual(fake.requests_for("locomotion", "stop"), [])
+            self.assertEqual(fake.requests_for("locomotion", "disable_pwm"), [])
+
 
 if __name__ == "__main__":
     unittest.main()
