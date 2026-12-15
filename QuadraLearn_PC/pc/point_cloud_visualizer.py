@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import math
+import time
+from matplotlib.colors import to_rgba
 from dataclasses import dataclass
 from typing import Any
 
@@ -47,7 +49,7 @@ class VisualizerConfig:
     show_hard_stop_box: bool = True
     hard_stop_half_width_m: float = 0.145
     hard_stop_min_x_m: float = 0.1515
-    hard_stop_range_m: float = 0.31
+    hard_stop_range_m: float = 0.36
 
     def __post_init__(self) -> None:
         max_range: Any = self.max_range_m
@@ -89,6 +91,8 @@ class PointCloudVisualizer:
     def __init__(self, config: VisualizerConfig | None = None) -> None:
         self.config = config if config is not None else VisualizerConfig()
         self._closed: bool = False
+        self._frame_time = time.monotonic()
+        self._stale = False
         self._fig: Any = None
         self._ax: Any = None
         self._robot_artist: Any = None
@@ -108,7 +112,8 @@ class PointCloudVisualizer:
 
         self._closed = False
         plt.ion()
-        self._fig, self._ax = plt.subplots()
+        self._fig, self._ax = plt.subplots(figsize=(8, 8), layout="constrained")
+        self._frame_time = time.monotonic()
 
         self._setup_axes()
         self._draw_robot()
@@ -140,7 +145,8 @@ class PointCloudVisualizer:
             zorder=5,
             label="Goal (marker)",
         )
-        self._ax.legend(loc="lower right", fontsize="small")
+        self._ax.legend(loc="lower right", fontsize="small", title="Faded points are remembered",
+                        title_fontsize="small")
 
         hud_bbox = {
             "boxstyle": "round,pad=0.3",
@@ -191,20 +197,41 @@ class PointCloudVisualizer:
             return
 
         if packet is None:
+            if time.monotonic() - self._frame_time > 1.5 and not self._stale:
+                self._stale = True
+                self._ax.set_title("NO NEW TELEMETRY  |  Last map frozen", color="crimson")
+                self._refresh()
             self.pump_events()
             return
 
+        self._frame_time = time.monotonic()
+        self._stale = False
+        self._ax.set_title(self.config.title + ("  |  " + packet.phase if packet.phase else ""), color="black")
         xy = packet.point_cloud.xy
         tags = packet.point_cloud.tags
         obs_xy = xy[tags == PointTag.OBSTACLE]
         bnd_xy = xy[tags == PointTag.BOUNDARY]
         self._obstacle_artist.set_offsets(self._to_screen(obs_xy))
         self._boundary_artist.set_offsets(self._to_screen(bnd_xy))
-        self._update_goal_artist(packet.goal)
+        ages = packet.point_cloud.timestamp - packet.point_cloud.points[:, 3]
+        for tag, artist, color in ((PointTag.OBSTACLE, self._obstacle_artist, self.config.obstacle_color),
+                                   (PointTag.BOUNDARY, self._boundary_artist, self.config.boundary_color)):
+            age = ages[tags == tag]
+            colors = np.tile(to_rgba(color), (len(age), 1))
+            colors[:, 3] = np.where(age <= 0.5, 1.0, 0.30)
+            artist.set_facecolors(colors)
+            artist.set_edgecolors(colors)
+        live = packet.goal is not None and packet.goal.detected
+        goal = packet.goal if live else packet.remembered_goal
+        self._goal_artist.set_alpha(1.0 if live else 0.45)
+        self._update_goal_artist(goal)
         self._nav_text.set_text(
             self._format_nav_text(packet.nav_state, packet.motion_command)
         )
-        self._goal_text.set_text(self._format_goal_text(packet.goal))
+        self._goal_text.set_text(
+            self._format_goal_text(goal).replace("Goal detected: True", "Last seen") if not live
+            else self._format_goal_text(goal)
+        )
         self._points_text.set_text(self._format_points_text(len(obs_xy), len(bnd_xy)))
         self._refresh()
 

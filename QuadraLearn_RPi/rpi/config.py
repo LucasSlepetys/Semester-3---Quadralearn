@@ -60,7 +60,7 @@ __all__ = [
 ]
 
 # --- Network & Port Defaults ---
-DEFAULT_PC_IP: str = "172.20.10.6"  # PC host running `pc.main` 2D visualizer
+DEFAULT_PC_IP: str = "172.20.10.10"  # PC host running `pc.main` 2D visualizer
 DEFAULT_RPI_IP: str = "172.20.10.7"  # Raspberry Pi host IP reference
 DEFAULT_BIND_IP: str = "0.0.0.0"  # Local bind IP for RPi servers (DHCP-safe)
 DEFAULT_TELEMETRY_PORT: int = 5005  # Outbound UDP port for PC telemetry stream
@@ -165,13 +165,13 @@ def default_esp32_config() -> Esp32InterfaceConfig:
         enable_imu=True,  # Poll IMU orientation and gyro snapshots [bool]
         enable_odometry=True,  # Poll grounded leg-kinematics odometry [bool]
         enable_luna=False,  # Poll TF-Luna LiDAR snapshots (opt-in) [bool]
-        luna_poll_divider=2,  # Poll TF-Luna once every N worker ticks [ticks]
+        luna_poll_divider=1,  # UART worker serializes all reads. Drain every cycle.  # Poll TF-Luna once every N worker ticks [ticks]
     )
 
 
 def default_memory_config() -> ObstacleMemoryConfig:
     return ObstacleMemoryConfig(
-        t_decay_s=7.0,  # Max age of stored obstacle/boundary points [s]
+        t_decay_s=120.0,  # Max age of stored obstacle/boundary points [s]
         memory_max_range_m=2.0,  # Max body-frame radius to accept/keep points [m]
         r_merge_m=0.01,  # Spatial deduplication merge radius [m]
         max_obstacle_points=500,  # Hard capacity cap for LiDAR obstacle buffer [pts]
@@ -184,14 +184,14 @@ def default_memory_config() -> ObstacleMemoryConfig:
 def default_navigation_config() -> NavigationConfig:
     return NavigationConfig(
         # Shared & Geometry
-        max_forward_m_s=0.015,  # Max autonomous forward walk speed [m/s]
-        max_turn_rad_s=0.060,  # Max autonomous yaw turn rate [rad/s]
+        max_forward_m_s=0.015,  # Crawl fallback until gait acknowledgment [m/s]
+        max_turn_rad_s=0.060,  # Crawl fallback until gait acknowledgment [rad/s]
         robot_half_width_m=FULL_FOOTPRINT_HALF_WIDTH_M,  # Standing footprint half-width [m]
         front_edge_offset_m=FRONT_EDGE_OFFSET_M,  # Body center to front sensor tip [m]
         min_front_x_m=CHASSIS_HALF_LENGTH_M,  # Ignore under-chassis/torso points in frontal check [m]
         sensor_timeout_s=1.0,  # Max allowed sensor staleness before FAULT_STOP [s]
         avoidance_phase=1,  # 1 = Walk-Stop-Turn, 2 = VFH+ [1|2]
-        scan_duration_s=2.0,  # Stationary LiDAR/camera scan dwell after pivot [s]
+        scan_duration_s=3.2,  # 1.5 s each way for the installed TF-Luna pan.
         hard_stop_m=0.15,  # Hard stop clearance ahead of front_edge_offset_m [m]
         safety_margin_m=0.01,  # Extra lateral inflation beyond robot_half_width_m [m]
         odometry_shifting=True,  # Whether memory points shift with odometry [bool]
@@ -203,15 +203,21 @@ def default_navigation_config() -> NavigationConfig:
         entry_debounce_frames=2,  # Consecutive ArUco frames to enter APPROACH [frames]
         t_lost_timeout_s=3.0,  # Timeout to drop lost goal outside blind zone [s]
         cam_blind_trigger_m=0.40,  # Range below which odom propagates blind goal [m]
-        arrival_threshold_m=0.20,  # Distance to declare GOAL_REACHED [m]
-        goal_blocked_arrival_m=0.25,  # Max distance to accept blocked GOAL_REACHED [m]
+        # ArUco coordinates are measured from the chassis origin, not the nose.
+        arrival_threshold_m=FRONT_EDGE_OFFSET_M + 0.225,  # Distance to declare GOAL_REACHED [m]
+        goal_blocked_arrival_m=FRONT_EDGE_OFFSET_M + 0.225,  # Max distance to accept blocked GOAL_REACHED [m]
         # Phase 1: Walk-Stop-Turn
+        braking_horizon_s=2.3,  # Time budget for scanning, UART and landing
+        min_walk_m_s=0.032,  # Stop before a smaller step becomes ineffective
+        settle_s=0.65,
+        blocked_confirm_s=0.6,
+        target_hold_s=0.55,
         phase1_stop_dist_m=0.20,  # Slowdown/stop clearance ahead of front edge [m]
         phase1_resume_dist_m=0.30,  # Post-scan clearance required to resume [m]
-        phase1_min_turn_deg=45.0,  # Minimum random pivot angle [deg]
-        phase1_max_turn_deg=135.0,  # Maximum random pivot angle [deg]
+        phase1_min_turn_deg=45.0,  # Minimum pivot angle [deg]
+        phase1_max_turn_deg=60.0,  # Maximum pivot angle [deg]
         phase1_kp_turn=1.0,  # Proportional turn gain toward goal bearing [1/s]
-        phase1_gradual_slowdown=True,  # Taper speed between r_stop and r_hard [bool]
+        phase1_gradual_slowdown=True,  # Brake on the way to the stop distance [bool]
         phase1_goal_align_tol_deg=10.0,  # Heading error above which robot turns in place [deg]
         # Phase 2: VFH+ & Billiard Sweep
         use_billiard_sweep=True,  # Enable billiard heading bounces in SEARCH [bool]
@@ -274,7 +280,12 @@ def default_telemetry_config() -> SenderConfig:
 class RobotConfig:
     """Top-level Raspberry Pi configuration aggregating all subsystem configs."""
 
-    loop_hz: float = 10.0  # Main coordinator control loop frequency [Hz]
+    loop_hz: float = 10.0
+    default_gait: str = "trot"
+    trot_percent: int = 100
+    sensor_grace_s: float = 2.5
+    status_timeout_s: float = 2.5
+    operator_timeout_s: float = 2.5
     dry_run: bool = (
         False  # Run perception/planning without sending locomotion commands [bool]
     )
@@ -315,6 +326,12 @@ class RobotConfig:
 
     def __post_init__(self) -> None:
         _check_finite(self.loop_hz, "loop_hz", positive=True)
+        _check_int(self.trot_percent, "trot_percent", 1, 100)
+        if self.default_gait not in ("crawl", "trot"):
+            raise ValueError("default_gait must be crawl or trot")
+        _check_finite(self.operator_timeout_s, "operator_timeout_s", positive=True)
+        _check_finite(self.sensor_grace_s, "sensor_grace_s", positive=True)
+        _check_finite(self.status_timeout_s, "status_timeout_s", positive=True)
         _check_int(self.esp32_baud, "esp32_baud", 1)
         _check_int(self.cmd_port, "cmd_port", 1, 65535)
         if self.initial_mode not in _ALLOWED_INITIAL_MODES:

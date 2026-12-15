@@ -968,17 +968,17 @@ class TestSystemCoordinator(unittest.TestCase):
         self.assertEqual(nd["state"], "SEARCH")
         self.assertIn("motion_phase", nd)
         self.assertIn("min_front_dist_m", nd)
-        self.assertAlmostEqual(float(nd["r_hard_m"]), 0.31)
+        self.assertAlmostEqual(float(nd["r_hard_m"]), 0.36)
         self.assertFalse(nd["blocked_in_approach"])
         self.assertEqual(nd["obs_count"], 0)
         self.assertEqual(nd["bnd_count"], 1)
         self.assertIsNone(nd["fault_reason"])
 
-    def test_camera_interface_import_runtime_skip_when_picamera2_missing(self) -> None:
+    def test_camera_interface_import_without_opening_a_camera(self) -> None:
         try:
-            import picamera2  # noqa: F401
+            from cv2 import aruco  # noqa: F401
         except ImportError:
-            self.skipTest("picamera2 not installed on this platform")
+            self.skipTest("OpenCV with ArUco is unavailable")
         from rpi.sensors.camera_interface import CameraInterface
 
         self.assertIsNotNone(CameraInterface)

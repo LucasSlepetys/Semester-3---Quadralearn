@@ -164,6 +164,11 @@ class Esp32Interface:
         self._last_lidar_valid_ts: float | None = None
 
         self._pending_motion: tuple[float, float] | None = None
+        self._inflight_motion: tuple[float, float] | None = None
+        self._motion_at: float | None = None
+        self._motion_watchdog = False
+        self._sensor_status: dict[str, str] = {}
+        self._luna_pan: tuple[float, float, bool] | None = None
         self._last_sent_motion: tuple[float, float] | None = None
 
     @classmethod
@@ -212,6 +217,11 @@ class Esp32Interface:
             self._lidar_inbox.clear()
             self._last_lidar_valid_ts = None
             self._last_odom_esp_us = None
+            self._inflight_motion = None
+            self._motion_at = None
+            self._motion_watchdog = False
+            self._sensor_status.clear()
+            self._luna_pan = None
             self._pending_motion = None
             self._last_sent_motion = None
             self._fail_pending_commands_locked("STOPPED")
@@ -310,6 +320,37 @@ class Esp32Interface:
         except Exception:
             return None
 
+    @property
+    def sensor_status(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self._sensor_status)
+
+    @property
+    def luna_pan(self) -> tuple[float, float, bool] | None:
+        with self._lock:
+            return self._luna_pan
+
+    def _record_sensor(self, name: str, reply: dict[str, Any]) -> None:
+        data = reply.get("data")
+        if not reply.get("accepted"):
+            msg = str(reply.get("code", "REJECTED"))
+        elif not isinstance(data, dict):
+            msg = "MALFORMED_REPLY"
+        elif name == "imu":
+            errors = []
+            for axis in ("roll", "pitch", "yaw"):
+                rec = data.get(axis)
+                quality = rec.get("quality") if isinstance(rec, dict) else None
+                if quality != "VALID":
+                    errors.append(f"{axis} {quality or 'unavailable'}")
+            msg = ", ".join(errors) or "OK"
+        else:
+            msg = str(data.get("status") or data.get("quality", "MISSING"))
+            if msg == "VALID":
+                msg = "OK"
+        with self._lock:
+            self._sensor_status[name] = msg
+
     def get_imu(self) -> ImuReading | None:
         """Return latest fresh ImuReading, or None if unavailable or stale."""
         with self._lock:
@@ -397,11 +438,12 @@ class Esp32Interface:
         with self._lock:
             if self._stop.is_set() or not self._healthy:
                 return
-            ref = (
-                self._pending_motion
-                if self._pending_motion is not None
-                else self._last_sent_motion
-            )
+            # A zero arriving while a nonzero request is in flight must not be
+            # discarded just because the previous *acknowledged* value was zero.
+            self._motion_at = self._clock()
+            if self._motion_watchdog and (fwd or yaw):
+                return
+            ref = self._pending_motion or self._inflight_motion or self._last_sent_motion
             if ref is not None:
                 same_vals = (
                     abs(fwd - ref[0]) <= _MOTION_EPS
@@ -762,8 +804,10 @@ class Esp32Interface:
             code = str(reply.get("code", "UNKNOWN"))
             req_id = reply.get("id")
 
-            if accepted and cmd.module == "locomotion" and cmd.command == "select_gait":
+            if accepted and cmd.module == "locomotion" and cmd.command in ("select_gait", "stop", "disable_pwm"):
                 with self._lock:
+                    self._motion_watchdog = False
+                    self._motion_at = None
                     self._pending_motion = None
                     self._last_sent_motion = None
                     self._last_motion_error = None
@@ -791,6 +835,13 @@ class Esp32Interface:
         with self._lock:
             pending = self._pending_motion
             self._pending_motion = None
+            # The serial heartbeat is independent of the coordinator thread.
+            # Don't let that heartbeat sustain an old walking command on a stall.
+            if (self._motion_at is not None and self._clock() - self._motion_at > 0.8
+                    and any(pending or self._last_sent_motion or ())):
+                pending = (0.0, 0.0)
+                self._motion_watchdog = True
+            self._inflight_motion = pending
         if pending is None:
             return
         fwd, yaw = pending
@@ -799,33 +850,38 @@ class Esp32Interface:
             "set_motion",
             {"forward_m_s": fwd, "yaw_rate_rad_s": yaw},
         )
-        if reply.get("accepted"):
-            with self._lock:
+        with self._lock:
+            self._inflight_motion = None
+            if reply.get("accepted"):
                 self._last_sent_motion = (fwd, yaw)
-                self._last_motion_error = None
-        else:
-            code = str(reply.get("code", "UNKNOWN"))
-            with self._lock:
-                self._last_motion_error = code
+                self._last_motion_error = "COORDINATOR_TIMEOUT" if self._motion_watchdog else None
+            else:
+                self._last_motion_error = str(reply.get("code", "UNKNOWN"))
+
+    def _service_controls(self) -> None:
+        self._drain_commands()
+        if not self._stop.is_set():
+            self._flush_pending_motion()
 
     def _poll_loop(self) -> None:
         poll_tick = 0
         try:
             while not self._stop.is_set():
                 t_start = self._clock()
-                self._drain_commands()
-                if not self._stop.is_set():
-                    self._flush_pending_motion()
+                self._service_controls()
                 if self.config.enable_imu and not self._stop.is_set():
                     self._poll_imu()
+                    self._service_controls()
                 if self.config.enable_odometry and not self._stop.is_set():
                     self._poll_odometry()
+                    self._service_controls()
                 if (
                     self.config.enable_luna
                     and (poll_tick % self.config.luna_poll_divider == 0)
                     and not self._stop.is_set()
                 ):
                     self._poll_luna()
+                    self._service_controls()
                 poll_tick += 1
 
                 elapsed = self._clock() - t_start
@@ -836,11 +892,15 @@ class Esp32Interface:
             with self._lock:
                 self._healthy = False
                 self._last_error = f"{type(exc).__name__}: {exc}"
+            # A failed polling thread cannot send zero. Do not leave a separate
+            # UART heartbeat running and mask the lost controller from the ESP32.
+            self._client.close()
         finally:
             self._fail_pending_commands("LINK_LOST")
 
     def _poll_imu(self) -> None:
         reply = self._client.get_imu()
+        self._record_sensor("imu", reply)
         t_rx = self._clock()
         if not reply.get("accepted"):
             return
@@ -911,6 +971,7 @@ class Esp32Interface:
 
     def _poll_odometry(self) -> None:
         reply = self._client.request("odometry", "get_snapshot", {})
+        self._record_sensor("odom", reply)
         t_rx = self._clock()
         if not reply.get("accepted"):
             return
@@ -990,6 +1051,7 @@ class Esp32Interface:
 
     def _poll_luna(self) -> None:
         reply = self._client.request("luna", "get_snapshot", {})
+        self._record_sensor("luna", reply)
         t_rx = self._clock()
         if not reply.get("accepted"):
             with self._lock:
@@ -1049,6 +1111,9 @@ class Esp32Interface:
         with self._lock:
             self._prune_stale_lidar_inbox_locked(t_rx)
             self._last_lidar_valid_ts = t_sample
+            angle = _to_finite_float(data.get("servo_angle_rad"))
+            self._luna_pan = ((t_sample, angle, data.get("sweeping") is True)
+                              if angle is not None else None)
             self._latest_lidar = cloud
             if parsed_rows and (t_rx - t_sample) <= self.config.max_cache_age_s:
                 self._lidar_inbox.extend(parsed_rows)

@@ -15,8 +15,9 @@ from typing import Any
 
 try:
     from rpi.config import RobotConfig
+    from rpi.coordinator.runtime_monitor import OperationLog, OperatorWatch, SearchChecks
     from rpi.contracts import (
-        PointTag,
+        PointTag, PointCloud, GoalObservation, MotionCommand, OdomPose,
         SystemEvent,
         SystemState,
         SystemStatus,
@@ -38,9 +39,10 @@ try:
     from rpi.pc_comm.teleop_receiver import trot_teleop_limits
     from rpi.point_memory.point_cloud_memory import ObstacleMemory
 except ImportError:
-    from config import RobotConfig  # pyright: ignore[reportMissingImports]
+    from config import RobotConfig
+    from coordinator.runtime_monitor import OperationLog, OperatorWatch, SearchChecks  # pyright: ignore[reportMissingImports]
     from contracts import (
-        PointTag,
+        PointTag, PointCloud, GoalObservation, MotionCommand, OdomPose,
         SystemEvent,
         SystemState,
         SystemStatus,
@@ -74,12 +76,13 @@ except ImportError:
     )  # pyright: ignore[reportMissingImports]
 
 CameraInterface: Any = None
+_camera_import_error = ""
 for _mod in ("rpi.sensors.camera_interface", "sensors.camera_interface"):
     try:
         CameraInterface = __import__(_mod, fromlist=["CameraInterface"]).CameraInterface
         break
-    except ImportError:
-        pass
+    except ImportError as exc:
+        _camera_import_error = _camera_import_error or str(exc)
 
 _LOGGER = logging.getLogger(__name__)
 _PWM_PROMPT = (
@@ -99,7 +102,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--pc-ip",
         type=str,
-        default=cfg.telemetry.pc_ip if cfg.telemetry else "172.20.10.6",
+        default=cfg.telemetry.pc_ip if cfg.telemetry else "172.20.10.10",
     )
     p.add_argument(
         "--telemetry-port",
@@ -122,7 +125,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--esp32-port", type=str, nargs="?", const=cfg.esp32_port, default=None
     )
-    p.add_argument("--enable-luna", action=bool_act, default=cfg.esp32.enable_luna)
+    p.add_argument("--enable-luna", action=bool_act, default=None)
     p.add_argument(
         "--enable-odometry",
         "--odometry-shifting",
@@ -170,6 +173,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         a.esp32_port = a.esp32_port.strip()
         if not a.esp32_port:
             p.error("--esp32-port must not be empty")
+    if a.enable_luna is None:
+        a.enable_luna = a.esp32_port is not None
     if a.enable_luna and a.esp32_port is None:
         p.error("--enable-luna requires --esp32-port")
     for flag, en, val in (
@@ -220,17 +225,20 @@ def _sync_luna_sweep_state(
     enable_luna: bool,
     prev_state: SystemState,
     curr_state: SystemState,
-) -> None:
+) -> str:
     if esp32 is None or not enable_luna or prev_state == curr_state:
-        return
+        return ""
     if curr_state == SystemState.AUTONOMOUS_SEARCH:
         ok, code = esp32.request_luna_start_sweep()
         if not ok:
             _LOGGER.warning("Failed to start TF-Luna sweep: %s", code)
+            return f"TF-Luna start failed. {code}"
     elif prev_state == SystemState.AUTONOMOUS_SEARCH:
         ok, code = esp32.request_luna_stop_sweep()
         if not ok:
             _LOGGER.warning("Failed to stop TF-Luna sweep: %s", code)
+            return f"TF-Luna stop failed. {code}"
+    return ""
 
 
 def _reconfigure_nav(nav: AutonomousNavigator, cfg: NavigationConfig) -> None:
@@ -267,12 +275,18 @@ def run(
     config: RobotConfig | None = None,
 ) -> None:
     """Bootstrap hardware interfaces and run the persistent SystemCoordinator loop."""
-    if CameraInterface is None:
-        raise RuntimeError(
-            "CameraInterface could not be imported (picamera2 required on RPi)."
-        )
-
     b = config or RobotConfig()
+    events = OperationLog()
+    checks = SearchChecks()
+    operator_watch = OperatorWatch(b.operator_timeout_s)
+    camera_failure = ""
+    sweep_error = ""
+    selected_gait: str | None = None
+    armed = threading.Event()
+    stopping = threading.Event()
+    previous_cmd: MotionCommand | None = None
+    sensor_view: dict[str, Any] = {}
+    session_id = time.monotonic_ns()
     use_hz = b.loop_hz if hz is None else float(hz)
     use_dry = b.dry_run if dry_run is None else bool(dry_run)
     use_mode = b.initial_mode if initial_mode is None else initial_mode
@@ -335,20 +349,19 @@ def run(
         if esp32_port
         else None
     )
-    cam = CameraInterface(
-        config=b.camera, imu_provider=esp32.get_tilt_rad if esp32 else None
-    )
-
+    cam = None
+    manual_task = ManualGoalTask(config=goal_cfg)
+    sequence_task = SequenceTask(manual_goal_config=goal_cfg)
     tasks: dict[SystemState, BaseTask] = {
         SystemState.AUTONOMOUS_SEARCH: AutonomousSearchTask(
-            memory=memory, navigator=navigator
+            memory=memory, navigator=navigator, sensor_grace_s=b.sensor_grace_s
         ),
-        SystemState.MANUAL_GOAL: ManualGoalTask(config=goal_cfg),
-        SystemState.SEQUENCE: SequenceTask(manual_goal_config=goal_cfg),
+        SystemState.MANUAL_GOAL: manual_task,
+        SystemState.SEQUENCE: sequence_task,
     }
     teleop_task = None
     teleop_percent = 100
-    gait_lock = threading.Lock()
+    gait_lock = threading.RLock()
     if use_teleop:
         teleop_task = ManualTeleopTask(
             receiver=RPiTeleopReceiver(
@@ -360,11 +373,17 @@ def run(
         )
         tasks[SystemState.MANUAL_TELEOP] = teleop_task
 
+    def deliver(cmd: MotionCommand) -> None:
+        if esp32 is not None and not use_dry:
+            if stopping.is_set() or (selected_gait is not None and not armed.is_set()):
+                cmd = MotionCommand(timestamp=cmd.timestamp, source="COORDINATOR")
+            esp32.send_motion_command(cmd)
+
     coordinator = SystemCoordinator(
         tasks=tasks,
         telemetry_sender=sender,
         locomotion_sink=(
-            None if (use_dry or esp32 is None) else esp32.send_motion_command
+            None if (use_dry or esp32 is None) else deliver
         ),
     )
     req_q: queue.Queue[
@@ -377,11 +396,15 @@ def run(
     def submit_req(
         req: TaskRequest,
         pre_hook: Callable[[], None] | None = None,
-        timeout_s: float = 0.5,
+        timeout_s: float = 2.5,
     ) -> SystemStatus | None:
         done, out = threading.Event(), []
         req_q.put((req, pre_hook, done, out))
-        return out[0] if done.wait(timeout=timeout_s) and out else None
+        if done.wait(timeout=timeout_s) and out:
+            return out[0]
+        if req.target_state is not None:
+            done.set()  # Expired starts must never run later. Keep queued stops.
+        return None
 
     def get_status() -> dict[str, Any]:
         st = coordinator.status
@@ -405,18 +428,25 @@ def run(
             _LOGGER.warning("Failed to collect nav_debug", exc_info=True)
             nav_dbg = {}
         return {
+            "session": session_id,
+            "events": events.snapshot(),
             "state": st.state.value,
             "event": st.event.value,
             "nav_state": st.nav_state.value if st.nav_state else None,
             "message": st.message,
             "esp32": {
-                "connected": esp32 is not None,
+                "connected": bool(esp32 and esp32.is_healthy),
                 "healthy": bool(esp32 and esp32.is_healthy),
                 "locomotion_state": loco.get("state"),
                 "prepared": loco.get("prepared"),
                 "floor_confirmed": loco.get("floor_confirmed"),
                 "start_active": loco.get("start_active"),
-                "gait": loco.get("gait"),
+                "gait": selected_gait or loco.get("gait"),
+                "reported_gait": loco.get("gait"),
+                "status_age_s": round(lp[1], 3) if lp else None,
+                "requested_motion": loco.get("requested_motion"),
+                "applied_motion": loco.get("applied_motion"),
+                "problems": loco.get("problem", []),
                 "teleop_percent": teleop_percent,
                 "trot": loco.get("trot"),
                 "fault": next((p.get("code") for p in (loco.get("problem") or [])
@@ -432,6 +462,7 @@ def run(
                 ),
                 "odom": odom is not None,
                 "camera": cam_active,
+                **sensor_view,
                 "luna": bool(
                     esp32 and use_luna and esp32.get_lidar_cloud() is not None
                 ),
@@ -439,6 +470,8 @@ def run(
             "odom": {"x": odom.x, "y": odom.y, "yaw": odom.yaw} if odom else None,
             "config": {
                 "avoidance_mode": f"phase{cur.avoidance_phase}",
+                "max_forward_m_s": cur.max_forward_m_s,
+                "max_turn_rad_s": cur.max_turn_rad_s,
                 "yaw_comp": cur.enable_yaw_compensation,
                 "enable_luna": use_luna,
                 "dry_run": use_dry,
@@ -449,18 +482,46 @@ def run(
     def _task_reply(st: SystemStatus | None) -> tuple[bool, str, str, dict[str, Any]]:
         if st is None:
             return (False, "TIMEOUT", "Coordinator timed out", get_status())
-        return (
-            (False, "REJECTED", st.message, get_status())
-            if st.event == SystemEvent.REJECTED
-            else (True, "OK", st.message or st.event.value, get_status())
-        )
+        if st.event in (SystemEvent.REJECTED, SystemEvent.FAULT):
+            return False, st.event.value, st.message, get_status()
+        return True, "OK", st.message or st.event.value, get_status()
 
     def handle_cmd(
         cmd: str, params: dict[str, Any]
     ) -> tuple[bool, str, str, dict[str, Any]]:
-        nonlocal teleop_percent
+        nonlocal teleop_percent, selected_gait
         if cmd == "get_status":
-            return (True, "OK", "Status", get_status())
+            operator_watch.poll(params.get("operator_session"), time.monotonic())
+            snapshot = get_status()
+            if params.get("include_map") is True and sender is not None:
+                snapshot["map"] = sender.latest_payload
+            return (True, "OK", "Status", snapshot)
+        if use_dry and cmd in ("start", "prepare", "confirm_on_floor", "odom_reset", "start_phase1",
+                               "luna_start_sweep", "luna_stop_sweep", "luna_set_angle"):
+            return False, "DRY_RUN", "Dry run. No actuator command sent", get_status()
+        if cmd in ("start_teleop", "start_autonomous", "start_manual_goal", "run_routine", "start_phase1"):
+            if stopping.is_set():
+                return False, "STOPPING", "Wait for STOP to finish", get_status()
+            if not use_dry and (esp32 is None or not esp32.is_healthy):
+                return False, "NO_ESP32", "Check --esp32-port and the serial connection", get_status()
+            if cmd in ("start_autonomous", "start_phase1"):
+                if not cam_active:
+                    return False, "CAMERA_ERROR", camera_failure, get_status()
+                if not use_luna and not use_dry:
+                    return False, "NO_LUNA", "Restart Pi with --esp32-port --enable-luna", get_status()
+            if cmd == "start_phase1":
+                if coordinator.state != SystemState.IDLE:
+                    return False, "TASK_ACTIVE", "Stop the current task first", get_status()
+                ok, code, message, snapshot = handle_cmd("start", {})
+                if not ok:
+                    return ok, code, message, snapshot
+                cmd, params = "start_autonomous", {"avoidance_mode": "phase1",
+                                                   "operator_session": params.get("operator_session")}
+            if not use_dry and not armed.is_set():
+                return False, "NOT_STARTED", "Use prepare, floor and start before requesting a task", get_status()
+        if cmd in ("luna_start_sweep", "luna_stop_sweep", "luna_set_angle", "odom_reset") and (
+                coordinator.state == SystemState.AUTONOMOUS_SEARCH):
+            return False, "TASK_ACTIVE", "Stop the search before changing its sensors", get_status()
         if cmd == "stop":
             cmd = "home_stop"
         if cmd == "select_gait":
@@ -479,7 +540,7 @@ def run(
                 limits, pct = b.teleop, 100
                 if gait == "trot":
                     try:
-                        v, w, pct = trot_teleop_limits(esp32.trot_settings, params.get("percent"))
+                        v, w, pct = trot_teleop_limits(esp32.trot_settings, params.get("percent", b.trot_percent))
                     except ValueError as exc:
                         return (False, "BAD_TROT_SETTINGS", str(exc), get_status())
                     limits = dataclasses.replace(b.teleop, max_forward_m_s=v, max_turn_rad_s=w)
@@ -488,11 +549,20 @@ def run(
                     return (False, code, f"{code}. Wait for stop to finish before changing gait.", get_status())
                 if teleop_task is not None:
                     teleop_task.config = limits
-                teleop_percent = pct
+                teleop_percent, selected_gait = pct, gait
+                armed.clear()
+                v, w = limits.max_forward_m_s, limits.max_turn_rad_s
+                navigator.set_speed_limits(v, w)
+                nav_box[0] = dataclasses.replace(nav_box[0], max_forward_m_s=v, max_turn_rad_s=w)
+                effective = dataclasses.replace(goal_cfg, default_speed_m_s=v, default_turn_rad_s=w,
+                                                max_speed_m_s=v, max_turn_rad_s=w)
+                manual_task.config = effective
+                sequence_task.set_goal_config(effective)
+                events.report("gait", f"{gait} {pct}% ({v:.4f} m/s, {w:.4f} rad/s)")
                 snapshot = get_status()
                 # The UART acknowledgement is newer than periodic status.
                 snapshot["esp32"]["gait"] = gait
-                return (True, code, f"{gait} selected. WASD {pct}% "
+                return (True, code, f"{gait} selected. WASD and navigation {pct}% "
                         f"({limits.max_forward_m_s:.4f} m/s, {limits.max_turn_rad_s:.4f} rad/s). "
                         "Start is off.", snapshot)
         if cmd in ("pause", "home_stop", "disable_pwm"):
@@ -503,6 +573,8 @@ def run(
                     "disable_pwm requires confirm_supported=true",
                     get_status(),
                 )
+            if cmd != "pause":
+                armed.clear()
             submit_req(TaskRequest.stop())
             if esp32 is None:
                 return (False, "NO_ESP32", "ESP32 not connected", get_status())
@@ -525,6 +597,19 @@ def run(
         ):
             if esp32 is None:
                 return (False, "NO_ESP32", "ESP32 not connected", get_status())
+            if cmd == "start":
+                if coordinator.state != SystemState.IDLE or stopping.is_set():
+                    return False, "TASK_ACTIVE", "Stop the active task first", get_status()
+                if selected_gait is None:
+                    return False, "NO_GAIT", "Select gait trot or gait crawl first", get_status()
+                ok, code = esp32.request_set_motion(0.0, 0.0)
+                if stopping.is_set():
+                    return False, "STOPPING", "Start cancelled by stop", get_status()
+                if ok:
+                    ok, code = esp32.request_start()
+                if ok:
+                    armed.set()
+                return ok, code, code, get_status()
             if cmd == "luna_set_angle":
                 if "angle_rad" not in params:
                     return (False, "BAD_PARAMS", "angle_rad is required", get_status())
@@ -533,7 +618,6 @@ def run(
                 ok, code = {
                     "prepare": esp32.request_prepare,
                     "confirm_on_floor": esp32.request_confirm_on_floor,
-                    "start": esp32.request_start,
                     "odom_reset": esp32.request_odometry_reset,
                     "luna_start_sweep": esp32.request_luna_start_sweep,
                     "luna_stop_sweep": esp32.request_luna_stop_sweep,
@@ -567,6 +651,7 @@ def run(
                 )
 
             def _apply() -> None:
+                operator_watch.begin(params.get("operator_session"), time.monotonic())
                 if av is not None or yc is not None:
                     nc = dataclasses.replace(
                         nav_box[0],
@@ -635,12 +720,35 @@ def run(
             return _task_reply(submit_req(req))
         return (False, "UNKNOWN_CMD", f"Unknown command: {cmd}", get_status())
 
+    def route_cmd(cmd: str, params: dict[str, Any]) -> tuple[bool, str, str, dict[str, Any]]:
+        # Status reads and STOP have independent paths so neither queues behind
+        # a long preparation request or a changing gait.
+        if cmd in ("stop", "pause", "home_stop", "stop_task", "disable_pwm"):
+            if cmd == "disable_pwm" and params.get("confirm_supported") is not True:
+                return handle_cmd(cmd, params)
+            stopping.set()
+            try:
+                if esp32 is not None and not use_dry:
+                    esp32.send_motion_command(MotionCommand(timestamp=time.monotonic(), source="COORDINATOR"))
+                # Serialize the final Stop with any outstanding Start handshake.
+                with gait_lock:
+                    return handle_cmd(cmd, params)
+            finally:
+                stopping.clear()
+        if cmd in ("start", "start_phase1", "select_gait", "start_teleop", "start_autonomous",
+                   "start_manual_goal", "run_routine"):
+            if stopping.is_set():
+                return False, "STOPPING", "Wait for STOP to finish", get_status()
+            with gait_lock:
+                return handle_cmd(cmd, params)
+        return handle_cmd(cmd, params)
+
     cmd_server = (
         CommandServer(
             cmd_bind_ip or b.cmd_bind_ip,
             b.cmd_port if cmd_port is None else cmd_port,
             get_status,
-            handle_cmd,
+            route_cmd,
         )
         if use_srv
         else None
@@ -652,41 +760,151 @@ def run(
 
     try:
         if esp32:
-            esp32.start()
-        cam.start()
-        cam_active = True
+            try:
+                esp32.start()
+            except Exception as exc:
+                events.report("UART", f"Could not connect. {exc}. Check serial and restart the Pi program", error=True)
+            if esp32.is_healthy and not use_dry and hasattr(esp32, "request_select_gait"):
+                initial = esp32.get_locomotion_status()
+                if initial and initial[0].get("start_active") is False:
+                    ok, code, message, _ = handle_cmd("select_gait", {"gait": b.default_gait})
+                    if not ok:
+                        events.report("gait", f"Default gait refused. {code} {message}", error=True)
+                else:
+                    events.report("gait", "Check status, send stop and select a gait before Start", error=True)
+        try:
+            if CameraInterface is None:
+                raise RuntimeError(_camera_import_error or "Camera interface could not be imported")
+            cam = CameraInterface(config=b.camera, imu_provider=esp32.get_tilt_rad if esp32 else None)
+            cam.start()
+            cam_active = True
+        except Exception as exc:
+            camera_failure = f"Camera unavailable. {type(exc).__name__} {exc}"
+            events.report("camera", camera_failure, error=True)
         if sender:
             sender.connect()
         if cmd_server:
             cmd_server.start()
+        events.report("runtime", f"Coordinator ready. Mode {use_mode}, Luna {use_luna}, "
+                      f"odometry {use_odom}, dry run {use_dry}")
+        last_epoch = None
         while True:
             waiter: tuple[threading.Event, list[SystemStatus]] | None = None
             if pending_req is None:
                 try:
                     req, hook, done, out = req_q.get_nowait()
-                    if hook and coordinator.state == SystemState.IDLE:
-                        hook()
-                    pending_req, waiter = req, (done, out)
+                    if not done.is_set():
+                        if hook and coordinator.state == SystemState.IDLE:
+                            hook()
+                        pending_req, waiter = req, (done, out)
                 except queue.Empty:
                     pass
-            goal_obs, cam_cloud = cam.get_latest()
+            if cam is not None and cam_active:
+                goal_obs, cam_cloud = cam.get_latest()
+            else:
+                goal_obs, cam_cloud = GoalObservation.not_detected(0.0), PointCloud.empty(0.0)
+            lidar = esp32.take_lidar_cloud() if esp32 else None
+            odom = esp32.get_odom() if esp32 else None
             t_now = time.monotonic()
-            _, status = coordinator.step(
+            starting_auto = (pending_req is not None and
+                             pending_req.target_state == SystemState.AUTONOMOUS_SEARCH
+                             and coordinator.state == SystemState.IDLE)
+            searching = starting_auto or coordinator.state == SystemState.AUTONOMOUS_SEARCH
+            if starting_auto:
+                checks.begin(t_now)
+                sweep_error = ""
+            epoch = getattr(esp32, "odom_reset_epoch", None)
+            if starting_auto or epoch != last_epoch:
+                memory.reset()
+                last_epoch = epoch
+            cam_age = t_now - min(goal_obs.timestamp, cam_cloud.timestamp)
+            cam_error = camera_failure or getattr(cam, "last_error", None)
+            if cam_active and cam_age > (nav_box[0].sensor_timeout_s or 1.0):
+                cam_error = cam_error or "Stale camera frames"
+            if cam_error:
+                goal_obs = GoalObservation.not_detected(goal_obs.timestamp)
+                cam_cloud = PointCloud.empty(cam_cloud.timestamp)
+            events.report("camera", cam_error or "", error=True)
+            cloud = memory.update(t_now, odom, lidar, cam_cloud, goal=goal_obs)
+            sensor_details = getattr(esp32, "sensor_status", {})
+            sensor_view = {
+                "camera": cam_active and not cam_error,
+                "camera_error": cam_error or None,
+                "camera_age_s": round(cam_age, 3) if cam_active else None,
+                "red_pixels": getattr(cam, "red_pixels", None),
+                "tape_points": len(cam_cloud),
+                "marker_id": goal_obs.marker_id,
+                "luna_age_s": round(t_now - lidar.timestamp, 3) if lidar is not None else None,
+                "status": sensor_details,
+            }
+            issue, fault = "", ""
+            lp = esp32.get_locomotion_status() if esp32 and hasattr(esp32, "get_locomotion_status") else None
+            loco = lp[0] if lp else {}
+            if esp32:
+                for name, value in sensor_details.items():
+                    events.report(name, "" if value in ("OK", "WAITING_FOR_FLOOR") else value, error=True)
+                for problem in (loco.get("problem") or []):
+                    if problem.get("severity") == "FAULT":
+                        fault = str(problem.get("code") or "ESP32 fault")
+                        break
+                warnings = ", ".join(str(p.get("code")) for p in (loco.get("problem") or [])
+                                     if p.get("severity") != "FAULT")
+                events.report("ESP32 warning", warnings, error=True)
+                if not esp32.is_healthy:
+                    fault = getattr(esp32, "last_error", "") or "ESP32 link lost"
+                elif lp and lp[1] > b.status_timeout_s:
+                    fault = "ESP32 status timeout"
+                elif getattr(esp32, "last_motion_error", None):
+                    fault = str(esp32.last_motion_error)
+                elif str(loco.get("state", "")).startswith("STATE_FAULT"):
+                    fault = str((loco.get("last_fault") or {}).get("code") or loco["state"])
+                events.report("ESP32", fault, error=True)
+                if fault:
+                    armed.clear()
+                if searching and not use_dry and not fault:
+                    if operator_watch.expired(t_now):
+                        fault = "PC operator link lost. Check Wi-Fi, then send stop before restarting"
+                    elif sweep_error:
+                        fault = sweep_error
+                    else:
+                        issue, fault = checks.check(
+                            t_now, esp32, loco, cam_age, cam_error, odom, lidar, use_odom,
+                            use_luna, previous_cmd, max_camera_age=min(nav_box[0].sensor_timeout_s or 1.0, 0.65),
+                        )
+                    if not use_odom and (imu := getattr(esp32, "get_imu", lambda: None)()) is not None:
+                        # Heading-only mode still measures turns. Never invent forward travel.
+                        odom = OdomPose(0.0, 0.0, 0.15, imu.roll, imu.pitch, imu.yaw, imu.timestamp)
+            # Starting the pan is asynchronous. The waiting state already reports this.
+            waiting = issue in ("TF-Luna sweep feedback", "ESP32 Start acknowledgement")
+            events.report("sensors", "" if waiting else issue, error=True)
+            previous_cmd, status = coordinator.step(
                 SensorSnapshot(
-                    t_now=t_now,
-                    camera_cloud=cam_cloud,
-                    goal_obs=goal_obs,
-                    lidar_cloud=esp32.take_lidar_cloud() if esp32 else None,
-                    odom_pose=esp32.get_odom() if esp32 else None,
+                    t_now=t_now, camera_cloud=cam_cloud, goal_obs=goal_obs,
+                    lidar_cloud=lidar, odom_pose=odom, map_cloud=cloud,
+                    remembered_goal=memory.remembered_goal, sensor_issue=issue, system_fault=fault,
                 ),
                 pending_request=pending_req,
             )
             pending_req = None
-            _sync_luna_sweep_state(esp32, use_luna, prev_state, coordinator.state)
-            prev_state = coordinator.state
+            if status.event in (SystemEvent.COMPLETED, SystemEvent.STOPPED, SystemEvent.FAULT):
+                events.report("task", status.message, error=status.event == SystemEvent.FAULT)
+            elif status.event == SystemEvent.RUNNING:
+                events.report("task", "")
+            if coordinator.state == SystemState.AUTONOMOUS_SEARCH:
+                dbg = navigator.get_debug_state()
+                detail = " ".join(filter(None, (dbg["state"], dbg["motion_phase"], status.message)))
+                events.report("navigation", detail)
+            else:
+                events.report("navigation", "")
+            events.report("telemetry", getattr(sender, "last_error", "") or "", error=True)
             if waiter:
                 waiter[1].append(status)
                 waiter[0].set()
+            sweep_error = _sync_luna_sweep_state(
+                esp32, use_luna and not use_dry, prev_state, coordinator.state
+            ) or sweep_error
+            events.report("sweep", sweep_error, error=True)
+            prev_state = coordinator.state
             if (sleep_s := period_s - (time.monotonic() - t_now)) > 0.0:
                 time.sleep(sleep_s)
     except KeyboardInterrupt:
@@ -710,7 +928,7 @@ def run(
             if esp32 and esp32.is_healthy:
                 for active, label, attr in (
                     (not use_dry, "pausing ESP32", "request_pause_in_place"),
-                    (use_luna, "stopping TF-Luna sweep", "request_luna_stop_sweep"),
+                    (use_luna and not use_dry, "stopping TF-Luna sweep", "request_luna_stop_sweep"),
                 ):
                     if active:
                         try:
@@ -723,7 +941,7 @@ def run(
                             _LOGGER.warning(
                                 "Exception %s during shutdown", label, exc_info=True
                             )
-                if sys.stdin and sys.stdin.isatty():
+                if not use_dry and sys.stdin and sys.stdin.isatty():
                     lp = (
                         esp32.get_locomotion_status()
                         if hasattr(esp32, "get_locomotion_status")
@@ -741,7 +959,7 @@ def run(
         finally:
             cam_active = False
             for label, fn in (
-                ("stopping camera", cam.stop),
+                ("stopping camera", cam.stop if cam else None),
                 ("stopping ESP32 interface", esp32.stop if esp32 else None),
                 ("closing telemetry sender", sender.close if sender else None),
             ):
@@ -754,6 +972,7 @@ def run(
 
 def main(argv: Sequence[str] | None = None) -> None:
     try:
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
         a = parse_args(argv)
         run(
             pc_ip=a.pc_ip,

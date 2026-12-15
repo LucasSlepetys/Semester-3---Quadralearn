@@ -1,18 +1,18 @@
 from __future__ import annotations
 
 import math
-import random
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
 try:
-    from ..contracts import OdomPose, PointCloud
+    from ..contracts import OdomPose, PointCloud, PointTag
 except ImportError:
     from rpi.contracts import (  # pyright: ignore[reportMissingImports]
         OdomPose,
         PointCloud,
+        PointTag,
     )
 
 __all__ = [
@@ -137,7 +137,21 @@ class _BaseAvoidance:
         mask = (x >= min_x) & (np.abs(y) <= r_safe)
         if not np.any(mask):
             return math.inf
-        return float(np.min(np.hypot(x[mask], y[mask])))
+        return float(np.min(x[mask]))  # clearance along the travel axis, including corners
+
+    def tape_before_goal(self, point_cloud: PointCloud, distance_m: float) -> bool:
+        cfg = self._config
+        x, y = point_cloud.xy.T
+        return bool(np.any((point_cloud.tags == PointTag.BOUNDARY)
+                           & (x >= cfg.min_front_x_m) & (x < distance_m)
+                           & (np.abs(y) <= cfg.robot_half_width_m + cfg.safety_margin_m)))
+
+    def turn_obstructed(self, point_cloud: PointCloud) -> bool:
+        """Check the swept body and foot envelope, including points to the sides."""
+        cfg = self._config
+        radius = math.hypot(cfg.front_edge_offset_m, cfg.robot_half_width_m) + cfg.safety_margin_m
+        xy = point_cloud.xy
+        return bool(np.any(xy[:, 0] ** 2 + xy[:, 1] ** 2 <= radius ** 2))
 
     def _choose_open_side_sign(self, point_cloud: PointCloud) -> int:
         left = math.inf
@@ -196,32 +210,18 @@ class WalkStopTurnAvoidance(_BaseAvoidance):
         r_resume = self._config.front_edge_offset_m + self._config.phase1_resume_dist_m
         min_dist = self._min_frontal_distance(point_cloud)
 
-        if min_dist <= r_hard:
+        # Brake before the front edge reaches a hit. Allow for one pan across
+        # the corridor, UART traffic and the last 300 ms diagonal. Below the
+        # useful step speed stop instead of taking ever smaller steps in place.
+        stop = max(r_hard, r_stop)
+        if min_dist <= stop or (after_scan and not allow_close_approach and min_dist < r_resume):
             return None
-
-        if allow_close_approach:
-            if min_dist >= r_stop or r_stop <= r_hard:
-                forward_speed = self._config.max_forward_m_s
-            else:
-                scale = max(0.0, min(1.0, (min_dist - r_hard) / (r_stop - r_hard)))
-                forward_speed = self._config.max_forward_m_s * scale
-        else:
-            if after_scan and min_dist < max(r_hard, r_resume):
+        forward_speed = self._config.max_forward_m_s
+        if self._config.phase1_gradual_slowdown:
+            clearance = min_dist - r_hard
+            forward_speed = min(forward_speed, clearance / self._config.braking_horizon_s)
+            if forward_speed < min(self._config.min_walk_m_s, self._config.max_forward_m_s):
                 return None
-
-            if self._config.phase1_gradual_slowdown:
-                if min_dist >= r_stop:
-                    forward_speed = self._config.max_forward_m_s
-                elif r_stop <= r_hard:
-                    return None
-                else:
-                    scale = max(0.0, min(1.0, (min_dist - r_hard) / (r_stop - r_hard)))
-                    forward_speed = self._config.max_forward_m_s * scale
-            else:
-                if not after_scan and min_dist <= max(r_stop, r_hard):
-                    return None
-                forward_speed = self._config.max_forward_m_s
-
         if target_yaw is None or not math.isfinite(target_yaw):
             turn_rad_s = self._compute_yaw_compensation(straight_yaw_error)
         else:
@@ -248,12 +248,10 @@ class WalkStopTurnAvoidance(_BaseAvoidance):
             if latched_sign is not None
             else self._choose_open_side_sign(point_cloud)
         )
-        angle = math.radians(
-            random.uniform(
-                self._config.phase1_min_turn_deg,
-                self._config.phase1_max_turn_deg,
-            )
-        )
+        # One bounded increment. The navigator scans again before continuing
+        # in the same direction. Do not bounce back to the original heading.
+        angle = math.radians(min(self._config.phase1_max_turn_deg,
+                                 max(self._config.phase1_min_turn_deg, 55.0)))
         return PivotPlan(
             turn_sign=turn_sign,
             target_angle_rad=angle,

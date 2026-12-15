@@ -49,6 +49,8 @@ class PCWifiReceiver:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            # Leave room for several large maps while Matplotlib is rendering.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
             sock.bind((self.config.bind_ip, int(self.config.port)))
             sock.settimeout(self.config.timeout_s)
         except Exception:
@@ -77,7 +79,9 @@ class PCWifiReceiver:
                 except (BlockingIOError, TimeoutError, OSError):
                     break
                 decoded = self._decode_packet(raw)
-                if decoded is not None:
+                if decoded is not None and (
+                    latest_valid is None or decoded.point_cloud.timestamp >= latest_valid.point_cloud.timestamp
+                ):
                     latest_valid = decoded
         finally:
             if self._sock is sock:
@@ -131,7 +135,10 @@ class PCWifiReceiver:
                 pts = np.empty((len(xy), 4), dtype=np.float64)
                 pts[:, :2] = xy
                 pts[:, 2] = tags
-                pts[:, 3] = float(raw_ts)
+                ages = np.asarray(pc_raw.get("age_ms", [0] * len(xy)), dtype=np.float64)
+                if ages.shape != (len(xy),) or not np.isfinite(ages).all() or np.any(ages < 0):
+                    return None
+                pts[:, 3] = float(raw_ts) - ages * 1.e-3
                 point_cloud = PointCloud(points=pts, timestamp=raw_ts)
 
             # 2. MotionCommand (optional)
@@ -161,7 +168,13 @@ class PCWifiReceiver:
             else:
                 return None
 
+            old = payload.get("remembered_goal")
+            phase = payload.get("phase")
+            if phase is not None and not isinstance(phase, str):
+                return None
             return TelemetryPacket(
+                remembered_goal=GoalObservation(**old) if isinstance(old, dict) else None,
+                phase=phase,
                 point_cloud=point_cloud,
                 motion_command=motion_command,
                 nav_state=nav_state,

@@ -73,6 +73,10 @@ class SensorSnapshot:
     goal_obs: GoalObservation
     lidar_cloud: PointCloud | None = None
     odom_pose: OdomPose | None = None
+    map_cloud: PointCloud | None = None
+    remembered_goal: GoalObservation | None = None
+    sensor_issue: str = ""
+    system_fault: str = ""
 
 
 @dataclass(frozen=True)
@@ -105,23 +109,46 @@ class BaseTask(ABC):
 class AutonomousSearchTask(BaseTask):
     """Wraps ObstacleMemory and AutonomousNavigator for autonomous search."""
 
-    def __init__(self, memory: ObstacleMemory, navigator: AutonomousNavigator) -> None:
+    def __init__(self, memory: ObstacleMemory, navigator: AutonomousNavigator,
+                 sensor_grace_s: float = 2.5) -> None:
         self._memory = memory
         self._navigator = navigator
+        self._sensor_grace_s = sensor_grace_s
+        self._waiting_since: float | None = None
+        self._shared_map = False
+
+    @property
+    def phase(self) -> str:
+        return "WAITING FOR SENSORS" if self._waiting_since is not None else self._navigator.get_debug_state()["motion_phase"]
 
     def enter(self, request: TaskRequest, sensors: SensorSnapshot) -> None:
-        del request, sensors
-        self._memory.reset()
+        self._waiting_since = None
+        self._shared_map = sensors.map_cloud is not None
+        if not self._shared_map:
+            self._memory.reset()
         self._navigator.reset()
         self._navigator.start()
 
     def step(self, sensors: SensorSnapshot) -> TaskStepResult:
-        snapshot = self._memory.update(
+        snapshot = sensors.map_cloud if sensors.map_cloud is not None else self._memory.update(
             t_now=sensors.t_now,
             odom_pose=sensors.odom_pose,
             lidar_points=sensors.lidar_cloud,
             camera_points=sensors.camera_cloud,
         )
+        if sensors.sensor_issue:
+            if self._waiting_since is None:
+                self._waiting_since = sensors.t_now
+                self._navigator.rescan()
+            expired = sensors.t_now - self._waiting_since >= self._sensor_grace_s
+            return TaskStepResult(
+                command=MotionCommand(timestamp=sensors.t_now, source="COORDINATOR"),
+                outcome=TaskOutcome.FAULT if expired else TaskOutcome.RUNNING,
+                message=("Sensor timeout. " if expired else "Waiting for ") + sensors.sensor_issue,
+                point_cloud=snapshot,
+                nav_state=NavState.FAULT_STOP if expired else self._navigator.state,
+            )
+        self._waiting_since = None
         cmd = self._navigator.step(
             point_cloud=snapshot,
             odom_pose=sensors.odom_pose,
@@ -130,6 +157,17 @@ class AutonomousSearchTask(BaseTask):
             t_now=sensors.t_now,
         )
         nav_state = self._navigator.state
+        if nav_state == NavState.GOAL_BLOCKED:
+            dbg = self._navigator.get_debug_state()
+            front = dbg["min_front_dist_m"]
+            detail = (f"Nearest point ahead {front:.2f} m from body centre."
+                      if front is not None else dbg["reason"])
+            return TaskStepResult(
+                command=MotionCommand(timestamp=sensors.t_now, source="COORDINATOR"),
+                outcome=TaskOutcome.COMPLETED,
+                message=f"Goal blocked by obstacle or red boundary. Stopped. {detail}",
+                point_cloud=snapshot, nav_state=nav_state,
+            )
         if nav_state == NavState.GOAL_REACHED:
             return TaskStepResult(
                 command=MotionCommand(timestamp=sensors.t_now, source="COORDINATOR"),
@@ -155,13 +193,15 @@ class AutonomousSearchTask(BaseTask):
         return TaskStepResult(
             command=cmd,
             outcome=TaskOutcome.RUNNING,
+            message=self._navigator.get_debug_state().get("reason", ""),
             point_cloud=snapshot,
             nav_state=nav_state,
         )
 
     def exit(self) -> None:
         self._navigator.stop()
-        self._memory.reset()
+        if not self._shared_map:
+            self._memory.reset()
 
 
 @dataclass(frozen=True)
@@ -583,6 +623,9 @@ class SequenceTask(BaseTask):
     def __init__(self, manual_goal_config: ManualGoalConfig | None = None) -> None:
         self._goal_task = ManualGoalTask(config=manual_goal_config)
         self.exit()
+
+    def set_goal_config(self, config: ManualGoalConfig) -> None:
+        self._goal_task.config = config
 
     def enter(self, request: TaskRequest, sensors: SensorSnapshot) -> None:
         self.exit()

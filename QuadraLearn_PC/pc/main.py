@@ -5,9 +5,10 @@ from __future__ import annotations
 import argparse
 import math
 import threading
+import time
 from collections.abc import Sequence
 
-from .operator import OperatorClient, run_operator_repl
+from .operator import OperatorClient, OperatorMonitor, run_operator_repl
 from .point_cloud_visualizer import PointCloudVisualizer, VisualizerConfig
 from .telemetry_receiver import PCWifiReceiver, ReceiverConfig
 from .teleop_sender import PCTeleopSender, TeleopSenderConfig
@@ -84,13 +85,16 @@ def run(
 ) -> None:
     """Run selected PC workflows (telemetry visualizer, teleop sender, operator REPL)."""
     stop_event = threading.Event()
-    client = OperatorClient(rpi_ip, cmd_port) if operator else None
+    client = OperatorClient(rpi_ip, cmd_port, monitored=True) if operator else None
+    monitor = OperatorMonitor(client, stop_event, telemetry) if client is not None else None
     receiver: PCWifiReceiver | None = None
     visualizer: PointCloudVisualizer | None = None
     teleop_sender: PCTeleopSender | None = None
     interrupted = False
 
     try:
+        if monitor is not None:
+            threading.Thread(target=monitor.run, name="OperatorMonitor", daemon=True).start()
         if telemetry:
             receiver = PCWifiReceiver(
                 ReceiverConfig(bind_ip=bind_ip.strip(), port=telemetry_port)
@@ -117,8 +121,21 @@ def run(
                     TeleopSenderConfig(rpi_ip=rpi_ip, port=teleop_port)
                 )
                 teleop_sender.start(stop_event=stop_event)
+            last_stamp = -math.inf
             while visualizer.is_open() and not stop_event.is_set():
-                visualizer.update_graph(receiver.receive())
+                packet = receiver.receive()
+                if monitor is not None:
+                    if packet is not None:
+                        monitor.last_udp = time.monotonic()
+                    elif (backup := monitor.take_map()) is not None:
+                        packet = PCWifiReceiver._decode_packet(backup)
+                if packet is not None:
+                    ts = packet.point_cloud.timestamp
+                    if ts <= last_stamp and last_stamp - ts < 15:
+                        packet = None
+                    else:
+                        last_stamp = ts
+                visualizer.update_graph(packet)
         elif client is not None:
             run_operator_repl(
                 client,
@@ -139,8 +156,11 @@ def run(
         stop_event.set()
         if teleop_sender is not None:
             teleop_sender.stop()
-        if interrupted and client is not None:
-            client.send("pause")
+        if client is not None and (interrupted or operator):
+            # A closed operator console should not leave an autonomous task running.
+            result = client.send("pause", timeout_s=3.0)
+            if not result.get("ok"):
+                print(f"Pause unconfirmed. {result.get('message')}", flush=True)
         if visualizer is not None:
             visualizer.close_visualizer()
         if receiver is not None:

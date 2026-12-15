@@ -1,20 +1,20 @@
 # QuadraLearn walking trot
 
-Crawl remains the boot gait. Trot alternates front left with rear right, then front right with rear left. All four feet touch down between diagonal pairs. The ESP32 plans the steps locally. The Pi sends a requested speed and yaw rate.
+The ESP32 boots in crawl. The updated Pi selects **trot at 100%** on a healthy disarmed connection. Start stays off. See [PHASE1.md](PHASE1.md) for the autonomous setup. Trot alternates front left with rear right, then front right with rear left. All four feet touch down between diagonal pairs. The ESP32 plans the steps locally. The Pi sends a requested speed and yaw rate.
 
 **Use a catch harness, an independent way to cut servo power and an open, level floor for the first tests.** Someone must watch the robot and power supply. Keep hands away from moving links. A fall, slip, overload or stalled servo is possible even if every mathematical check passes. The software has no motor temperature sensor. A hold, pause or stop can keep the servos powered and hot.
 
 ## Upgrading from the first trot version
 
-Only the ESP32 application needs updating for the larger turn. After uploading the robot firmware, restart the Pi program so it reads the new limits from `system/get_info`. The PC controls are unchanged. At 100%, check that the gait acknowledgement shows **0.1200 m/s and 0.6000 rad/s**. A 100% reading of 0.1800 rad/s means the old limit is still in use.
+The larger turn already works on the expo robot. Keep that firmware for Phase 1. The following upgrade notes apply to earlier boards. After uploading the robot firmware, restart the Pi program so it reads the new limits from `system/get_info`. The PC controls are unchanged. At 100%, check that the gait acknowledgement shows **0.1200 m/s and 0.6000 rad/s**. A 100% reading of 0.1800 rad/s means the old limit is still in use.
 
 Use **A or D alone** to pivot in place. Start with short taps at 25%, then try 50% and 75% before 100%. For each change, leave teleop, send `stop`, wait for the stance to settle and Start to switch off, then select the new percentage. The old full turn rate is available at `gait trot 30`. This also reduces straight speed to 30%.
 
 ## Get the right programs running
 
-1. Use the updated ESP32, Pi and PC files together. Keep the current robot's measured `lib/Configuration/src/installed_endpoints.cpp`. If transferring through Git, include your local calibration changes and the new controller files.
+1. For the expo robot use the two [Phase 1 commands](PHASE1.md) and skip the firmware step below. For an older robot use the updated ESP32, Pi and PC files together. Keep the current robot's measured `lib/Configuration/src/installed_endpoints.cpp`. If transferring through Git, include your local calibration changes and the new controller files.
 2. In `QuadraLearn_ESP32` build with `pio run -e robot`. The current default environment is `feedback_capture`, which cannot walk. After a successful build, secure the chassis with servo power isolated before using `pio run -e robot -t upload` on the correct board. The host tests passed for the new gait. The Windows test environment could not launch the Xtensa compiler, so target compilation and timing are still unverified.
-3. From `QuadraLearn_RPi`, launch your usual Pi stack in idle mode with the command server and teleop enabled. For the configured serial device, a minimal command is `python3 -m rpi.main --esp32-port /dev/serial0 --initial-mode idle --enable-cmd-server --enable-teleop --no-enable-telemetry`. Keep your existing camera and Luna options if needed.
+3. For a manual test without the map, launch the Pi stack from `QuadraLearn_RPi` in idle mode. For the configured serial device, a minimal command is `python3 -m rpi.main --esp32-port /dev/serial0 --initial-mode idle --enable-cmd-server --enable-teleop --no-enable-telemetry`. Keep your existing camera and Luna options if needed.
 4. From `QuadraLearn_PC`, run `python -m pc.main --operator --no-telemetry --rpi-ip PI_IP` with the Pi's address in place of `PI_IP`. Use the operator console to send the following commands **one at a time**. Wait for each acknowledgement. If one fails, stop and inspect `status`.
 
 ## First run
@@ -37,7 +37,7 @@ If the robot leans progressively, drags a foot, buzzes, heats quickly, draws exc
 
 ## Speed and tuning
 
-`gait trot` starts with 25% of both WASD speed limits. After successful short tests, use STOP between 25%, 50%, 75% and 100%. The percentage scales travel and yaw. It does **not** scale lift, cadence, current or heat. Automatic tasks and manual goals keep their own SI speed requests. Test those separately since stopping distance changes.
+`gait trot` uses the Pi default of 100%. Choose `gait trot 25` for 25%. Send `stop` and wait before changing the setting. The percentage scales the speed and yaw limits for WASD, navigation and manual goals. Explicit goal and routine requests remain limited by the selected gait. Lift, cadence, current and heat do not scale with the percentage.
 
 | WASD profile | Straight limit | Turn limit |
 | --- | ---: | ---: |

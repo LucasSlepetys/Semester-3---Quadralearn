@@ -87,6 +87,8 @@ class SystemCoordinator:
 
     @staticmethod
     def _combine_sensor_clouds(sensors: SensorSnapshot) -> PointCloud:
+        if sensors.map_cloud is not None:
+            return sensors.map_cloud
         lidar = sensors.lidar_cloud
         camera = sensors.camera_cloud
         if lidar is None or len(lidar) == 0:
@@ -120,6 +122,8 @@ class SystemCoordinator:
                     motion_command=cmd,
                     nav_state=self._status.nav_state,
                     goal=sensors.goal_obs,
+                    remembered_goal=sensors.remembered_goal,
+                    phase=getattr(self._tasks.get(self._state), "phase", None),
                 )
             )
 
@@ -213,6 +217,13 @@ class SystemCoordinator:
             return self._dispatch(self._zero_command(t_now), sensors, None)
 
         active_task = self._tasks[self._state]
+        if sensors.system_fault:
+            active_task.exit()
+            self._state = SystemState.FAULT_STOP
+            self._fault_message = sensors.system_fault
+            self._status = SystemStatus(state=self._state, event=SystemEvent.FAULT,
+                                        message=self._fault_message, timestamp=t_now)
+            return self._dispatch(self._zero_command(t_now), sensors, None)
         result = active_task.step(sensors)
 
         if result.outcome == TaskOutcome.COMPLETED:

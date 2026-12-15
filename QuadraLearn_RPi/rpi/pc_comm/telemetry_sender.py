@@ -31,6 +31,8 @@ class RPiWifiSender:
     def __init__(self, config: SenderConfig) -> None:
         self.config = config
         self._sock: socket.socket | None = None
+        self.latest_payload: dict[str, Any] | None = None
+        self.last_error: str | None = None
 
     def connect(self) -> None:
         """Create and configure the non-blocking UDP socket."""
@@ -59,6 +61,7 @@ class RPiWifiSender:
                     "timestamp": pc.timestamp,
                     "xy": np.round(pc.xy, 4).tolist(),
                     "tags": pc.tags.astype(int).tolist(),
+                    "age_ms": np.maximum(0, np.rint(1000 * (pc.timestamp - pc.timestamps))).astype(int).tolist(),
                 },
                 "motion_command": (
                     {
@@ -71,6 +74,9 @@ class RPiWifiSender:
                     else None
                 ),
                 "nav_state": nav_state.value if nav_state is not None else None,
+                "phase": packet.phase,
+                "remembered_goal": (vars(packet.remembered_goal)
+                                    if packet.remembered_goal is not None else None),
                 "goal": (
                     {
                         "detected": goal.detected,
@@ -87,9 +93,13 @@ class RPiWifiSender:
             payload_bytes = json.dumps(
                 payload, separators=(",", ":"), allow_nan=False
             ).encode("utf-8")
+            # Published atomically for a PC requesting the last frame over HTTP.
+            self.latest_payload = payload
             self._sock.sendto(payload_bytes, (self.config.pc_ip, int(self.config.port)))
+            self.last_error = None
             return True
-        except (OSError, ValueError, TypeError, OverflowError):
+        except (OSError, ValueError, TypeError, OverflowError) as exc:
+            self.last_error = f"{type(exc).__name__} {exc}"
             return False
 
     def close(self) -> None:

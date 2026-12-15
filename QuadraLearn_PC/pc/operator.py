@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -41,7 +42,7 @@ _DEMO = {
     "duration": ("duration_s", "pos"),
     "cycles": ("cycles", "int"),
 }
-_HELP = "Commands: status | prepare | floor | gait crawl | gait trot [1-100] | start | pause (keep Start) | stop/home (land and disarm Start) | disable_pwm | odom_reset | teleop | quit\n  auto [phase1|phase2] [yaw=on|off] | luna start|stop|angle <deg>\n  goal [dist=X] [deg=Y] [time=T] [odom=on|off] [speed=V] [turn=W] | demo r1|r2|r7 [stand=S] [cycles=N] [duration=T]"
+_HELP = "Commands: status | prepare | floor | gait crawl | gait trot [1-100] | start | pause (keep Start) | stop/home (land and disarm Start) | disable_pwm | odom_reset | teleop | quit\n  start phase1 (arm and search) | auto [phase1|phase2] [yaw=on|off] | luna start|stop|angle <deg>\n  goal [dist=X] [deg=Y] [time=T] [odom=on|off] [speed=V] [turn=W] | demo r1|r2|r7 [stand=S] [cycles=N] [duration=T]"
 
 
 def _conv(raw: str, kind: str, name: str) -> Any:
@@ -62,7 +63,8 @@ def _conv(raw: str, kind: str, name: str) -> Any:
 class OperatorClient:
     """Stdlib HTTP JSON client for the RPi CommandServer."""
 
-    def __init__(self, rpi_ip: str, cmd_port: int = 5007) -> None:
+    def __init__(self, rpi_ip: str, cmd_port: int = 5007, *, monitored: bool = False) -> None:
+        self.operator_session = str(time.monotonic_ns()) if monitored else None
         self.rpi_ip, self.cmd_port = rpi_ip.strip(), int(cmd_port)
         self._base = f"http://{self.rpi_ip}:{self.cmd_port}"
 
@@ -80,10 +82,12 @@ class OperatorClient:
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
         tout = (
-            (30.0 if cmd in ("prepare", "home_stop") else 5.0)
+            (30.0 if cmd in ("prepare", "home_stop", "stop") else 8.0 if cmd == "start_phase1" else 5.0)
             if timeout_s is None
             else float(timeout_s)
         )
+        if self.operator_session and cmd in ("get_status", "start_phase1", "start_autonomous"):
+            params = {**(params or {}), "operator_session": self.operator_session}
         req = urllib.request.Request(
             f"{self._base}/cmd",
             data=json.dumps(
@@ -116,6 +120,66 @@ class OperatorClient:
             }
 
 
+class OperatorMonitor:
+    """Poll events independently of input() and the Matplotlib UI thread."""
+
+    def __init__(self, client: OperatorClient, stop: threading.Event, telemetry: bool) -> None:
+        self.client, self.stop, self.telemetry = client, stop, telemetry
+        self.last_udp = time.monotonic()
+        self._session = None
+        self._last_id = 0
+        self._backup: dict[str, Any] | None = None
+        self._lock = threading.Lock()
+        self._notice = ""
+
+    def _notify(self, text: str) -> None:
+        if text != self._notice:
+            self._notice = text
+            print(f"\n[connection] {text}", flush=True)
+
+    def poll(self) -> None:
+        need_map = self.telemetry and time.monotonic() - self.last_udp > 0.9
+        reply = self.client.send("get_status", {"include_map": need_map}, timeout_s=1.5)
+        if not reply.get("ok"):
+            self._notify(str(reply.get("message", "Pi unavailable")))
+            return
+        status = reply["status"]
+        if need_map:
+            payload = status.get("map")
+            if payload is not None:
+                with self._lock:
+                    self._backup = payload
+                self._notify("UDP missing. Using the map over HTTP. Check --pc-ip or UDP port 5005.")
+            else:
+                self._notify("No map from Pi. Enable telemetry on the Pi and check --pc-ip.")
+        else:
+            with self._lock:
+                self._backup = None
+            self._notify("Pi connected")
+        if status.get("session") != self._session:
+            self._session, self._last_id = status.get("session"), 0
+        for event in status.get("events", []):
+            if event["id"] > self._last_id:
+                self._last_id = event["id"]
+                prefix = "ERROR " if event.get("error") else ""
+                print(f"\n[{prefix}{event['channel']}] {event['message']}", flush=True)
+
+    def take_map(self) -> bytes | None:
+        with self._lock:
+            backup, self._backup = self._backup, None
+        if backup is not None:
+            return json.dumps(backup, allow_nan=False).encode()
+        return None
+
+    def run(self) -> None:
+        while not self.stop.is_set():
+            try:
+                self.poll()
+            except (TypeError, KeyError, ValueError, OSError, AttributeError) as exc:
+                self._notify(f"Cannot read Pi status. {exc}")
+            self.stop.wait(0.45)
+
+
 def _parse_kv(
     tokens: list[str], spec: dict[str, tuple[str, str]], usage: str
 ) -> dict[str, Any]:
@@ -134,6 +198,8 @@ def parse_command(line: str) -> tuple[str, dict[str, Any]] | None:
     if not (parts := line.strip().split()):
         return None
     verb, rest = parts[0].lower(), parts[1:]
+    if verb == "start" and [v.lower() for v in rest] == ["phase1"]:
+        return "start_phase1", {}
     if verb in _NO_ARG:
         if rest:
             raise ValueError(f"Usage: {verb}")
@@ -216,10 +282,23 @@ def format_status(status: dict[str, Any]) -> str:
     if e.get("gait") == "trot" or e.get("motion_error") or e.get("fault"):
         t = e.get("trot") or {}
         lines.append(
-            f"Motion: teleop={e.get('teleop_percent')}% fault={e.get('fault')} "
+            f"Motion: teleop={e.get('teleop_percent')}% navigation={c.get('max_forward_m_s')} m/s "
+            f"{c.get('max_turn_rad_s')} rad/s fault={e.get('fault')} "
             f"error={e.get('motion_error')} slowed={t.get('slowed')} waits={t.get('waits')} "
             f"peak loop/math={t.get('loop_us')}/{t.get('math_us')} us"
         )
+    if "camera_age_s" in s:
+        lines.append(f"Camera age {s.get('camera_age_s')} s | red pixels {s.get('red_pixels')} | "
+                     f"tape points {s.get('tape_points')} | marker {s.get('marker_id')} | "
+                     f"Luna age {s.get('luna_age_s')} s")
+        lines.append(f"Requested {e.get('requested_motion')} | applied {e.get('applied_motion')}")
+        for value in (s.get("camera_error"), e.get("last_error")):
+            if value:
+                lines.append(f"[ERROR] {value}")
+        for problem in e.get("problems") or []:
+            lines.append(f"[{problem.get('severity')}] {problem.get('code')}")
+        for event in (status.get("events") or [])[-3:]:
+            lines.append(f"[{event['channel']}] {event['message']}")
     nd = status.get("nav_debug")
     if isinstance(nd, dict) and nd and (
         status.get("state") == "AUTONOMOUS_SEARCH"
@@ -261,7 +340,7 @@ def _report(cmd: str, rep: dict[str, Any]) -> None:
         and rep.get("ok")
         and (rep.get("status") or {}).get("esp32", {}).get("start_active") is False
     ):
-        print("Note: ESP32 start_active is False; run 'start' to enable walking")
+        print("Waiting for ESP32 Start status. Use status to check the acknowledgement.")
 
 
 def _run_teleop(client: OperatorClient, teleop_port: int) -> None:
@@ -279,7 +358,7 @@ def _run_teleop(client: OperatorClient, teleop_port: int) -> None:
             print(f"Teleop error: {exc}")
     finally:
         sender.stop()
-        client.send("pause")
+        _report("pause", client.send("pause"))
 
 
 def run_operator_repl(
@@ -290,6 +369,7 @@ def run_operator_repl(
     stop_event: threading.Event | None = None,
 ) -> None:
     """Interactive PC operator REPL communicating with the RPi over HTTP."""
+    print(_HELP, flush=True)
     if start_in_teleop:
         _run_teleop(client, teleop_port)
     while stop_event is None or not stop_event.is_set():

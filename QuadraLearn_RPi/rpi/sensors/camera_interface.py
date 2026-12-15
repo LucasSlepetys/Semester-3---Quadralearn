@@ -12,7 +12,8 @@ if TYPE_CHECKING:
 import cv2
 import numpy as np
 from cv2 import aruco
-from picamera2 import Picamera2  # type: ignore
+if TYPE_CHECKING:
+    from picamera2 import Picamera2  # type: ignore
 
 try:
     from ..contracts import GoalObservation, PointCloud, PointTag
@@ -188,7 +189,12 @@ class CameraInterface:
         self._close_kernel = np.ones((5, 5), np.uint8)
 
         aruco_dict = aruco.getPredefinedDictionary(aruco.DICT_4X4_50)
-        self._detector = aruco.ArucoDetector(aruco_dict, aruco.DetectorParameters())
+        # Raspberry Pi OS ships both the older functional and newer object API.
+        if hasattr(aruco, "ArucoDetector"):
+            self._find_markers = aruco.ArucoDetector(aruco_dict, aruco.DetectorParameters()).detectMarkers
+        else:
+            self._find_markers = lambda gray: aruco.detectMarkers(gray, aruco_dict)
+        self._red_pixels = 0
 
         # Thread-safe state (immutable contract objects)
         self._lock = threading.Lock()
@@ -210,6 +216,7 @@ class CameraInterface:
         with self._lock:
             self._last_error = None
         try:
+            from picamera2 import Picamera2
             self._picam2 = Picamera2()
             picam2 = self._picam2
             assert picam2 is not None
@@ -228,7 +235,7 @@ class CameraInterface:
 
             if not self._first_frame_event.wait(timeout=timeout_s):
                 raise RuntimeError(
-                    "CameraInterface timed out waiting for the first frame."
+                    f"Camera startup timed out. {self.last_error or 'No frames received'}"
                 )
         except BaseException:
             self.stop()
@@ -264,6 +271,10 @@ class CameraInterface:
         with self._lock:
             self._imu_roll_rad = float(roll_rad)
             self._imu_pitch_rad = float(pitch_rad)
+
+    @property
+    def red_pixels(self) -> int:
+        return self._red_pixels
 
     def get_goal(self) -> GoalObservation:
         """Non-blocking: return latest ArUco GoalObservation."""
@@ -301,7 +312,7 @@ class CameraInterface:
         self, frame: np.ndarray, rot_mat: np.ndarray, ts: float
     ) -> GoalObservation:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        corners, ids, _ = self._detector.detectMarkers(gray)
+        corners, ids, _ = self._find_markers(gray)
         if ids is None or len(ids) == 0 or len(corners) == 0:
             return GoalObservation.not_detected(ts)
 
@@ -347,6 +358,7 @@ class CameraInterface:
     ) -> PointCloud:
         lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
         raw_mask = cv2.inRange(lab, self.lab_low, self.lab_high)
+        self._red_pixels = cv2.countNonZero(raw_mask)
         raw_mask = cv2.morphologyEx(raw_mask, cv2.MORPH_OPEN, self._open_kernel)
         raw_mask = cv2.morphologyEx(raw_mask, cv2.MORPH_CLOSE, self._close_kernel)
 
@@ -400,6 +412,7 @@ class CameraInterface:
                 boundary = self._detect_boundary(frame, rot_mat, ts)
 
                 with self._lock:
+                    self._last_error = None
                     self._latest_goal = goal
                     self._latest_boundary = boundary
                 frames_done += 1

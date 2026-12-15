@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from dataclasses import dataclass
 
 import numpy as np
 
 try:
-    from ..contracts import OdomPose, PointCloud, PointTag
+    from ..contracts import GoalObservation, OdomPose, PointCloud, PointTag
 except ImportError:
     from rpi.contracts import (  # pyright: ignore[reportMissingImports]
+        GoalObservation,
         OdomPose,
         PointCloud,
         PointTag,
@@ -72,6 +74,7 @@ class ObstacleMemory:
         self._bnd_xy = np.empty((0, 2), dtype=np.float64)
         self._bnd_t = np.empty(0, dtype=np.float64)
         self._prev_odom: OdomPose | None = None
+        self.remembered_goal: GoalObservation | None = None
         self._last_camera_t: float | None = None
         self._snapshot = PointCloud.empty(0.0)
 
@@ -81,6 +84,7 @@ class ObstacleMemory:
         odom_pose: OdomPose | None = None,
         lidar_points: PointCloud | None = None,
         camera_points: PointCloud | None = None,
+        goal: GoalObservation | None = None,
     ) -> PointCloud:
         """Run one memory update and return the new PointCloud snapshot.
 
@@ -97,6 +101,13 @@ class ObstacleMemory:
 
         if self.config.odometry_shifting:
             self._apply_odometry(odom_pose)
+        if goal is not None and goal.detected and (
+            self.remembered_goal is None or goal.timestamp > self.remembered_goal.timestamp
+        ):
+            self.remembered_goal = goal
+        ttl = self.config.t_decay_s if self.config.odometry_shifting else 0.6
+        if self.remembered_goal and t_now - self.remembered_goal.timestamp > ttl:
+            self.remembered_goal = None
         self._expire_points(t_now)
 
         if lidar_points is not None and len(lidar_points) > 0:
@@ -154,6 +165,10 @@ class ObstacleMemory:
             return
 
         dx, dy, dtheta = self._compute_planar_delta(prev_pose, odom_pose)
+        g = self.remembered_goal
+        if g is not None and g.x is not None and g.y is not None:
+            xy = self._transform_points_inverse(np.array([[g.x, g.y]]), dx, dy, dtheta)
+            self.remembered_goal = replace(g, x=float(xy[0, 0]), y=float(xy[0, 1]))
         self._obs_xy = self._transform_points_inverse(self._obs_xy, dx, dy, dtheta)
         self._bnd_xy = self._transform_points_inverse(self._bnd_xy, dx, dy, dtheta)
 

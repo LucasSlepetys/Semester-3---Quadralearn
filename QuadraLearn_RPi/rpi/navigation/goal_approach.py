@@ -34,6 +34,7 @@ class GoalApproach:
         self._debounce_count: int = 0
         self._last_cam_t: float | None = None
         self._last_seen_t: float | None = None
+        self._marker_id: int | None = None
         self._prev_odom: OdomPose | None = None
 
     def reset(self) -> None:
@@ -45,7 +46,12 @@ class GoalApproach:
         self._debounce_count = 0
         self._last_cam_t = None
         self._last_seen_t = None
+        self._marker_id = None
         self._prev_odom = None
+
+    @property
+    def last_seen_t(self) -> float | None:
+        return self._last_seen_t
 
     def mark_reached(self) -> None:
         self._goal_active = True
@@ -118,6 +124,9 @@ class GoalApproach:
             and goal_observation.x is not None
             and goal_observation.y is not None
         ):
+            if goal_observation.marker_id != self._marker_id:
+                self._marker_id = goal_observation.marker_id
+                self._debounce_count = 0
             self._debounce_count += 1
             raw_debounce = self._config.entry_debounce_frames
             required_frames = (
@@ -127,7 +136,7 @@ class GoalApproach:
                 self._goal_active = True
                 self._gx = goal_observation.x
                 self._gy = goal_observation.y
-                self._last_seen_t = float(t_now)
+                self._last_seen_t = float(cam_t)
                 return True
             return False
 

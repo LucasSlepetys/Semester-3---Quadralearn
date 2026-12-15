@@ -253,6 +253,7 @@ class NavState(Enum):
     SEARCH = "SEARCH"
     APPROACH = "APPROACH"
     GOAL_REACHED = "GOAL_REACHED"
+    GOAL_BLOCKED = "GOAL_BLOCKED"
     FAULT_STOP = "FAULT_STOP"
 
 
@@ -262,6 +263,8 @@ class TelemetryPacket:
     motion_command: MotionCommand | None = None
     nav_state: NavState | None = None
     goal: GoalObservation | None = None
+    remembered_goal: GoalObservation | None = None
+    phase: str | None = None
 
 
 class SystemState(Enum):

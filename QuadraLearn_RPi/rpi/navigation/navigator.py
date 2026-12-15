@@ -49,6 +49,7 @@ __all__ = ["AutonomousNavigator", "NavState", "NavigationConfig"]
 class _MotionPhase(Enum):
     DRIVING = "DRIVING"
     PIVOTING = "PIVOTING"
+    SETTLING = "SETTLING"
     SCANNING = "SCANNING"
 
 
@@ -77,6 +78,11 @@ class NavigationConfig:
     yaw_kp: float = 0.5
     max_yaw_correction_rad_s: float = 0.045
     # Phase 1
+    braking_horizon_s: float = 2.3
+    min_walk_m_s: float = 0.032
+    settle_s: float = 0.65
+    blocked_confirm_s: float = 0.6
+    target_hold_s: float = 0.55
     phase1_stop_dist_m: float = 0.20
     phase1_resume_dist_m: float = 0.30
     phase1_min_turn_deg: float = 45.0
@@ -100,6 +106,10 @@ class NavigationConfig:
     tabu_history_size: int = 2
 
     def __post_init__(self) -> None:
+        for key in ("braking_horizon_s", "min_walk_m_s", "settle_s", "blocked_confirm_s", "target_hold_s"):
+            value = getattr(self, key)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{key} must be finite and positive")
         raw_phase: Any = self.avoidance_phase
         if (
             isinstance(raw_phase, bool)
@@ -204,10 +214,31 @@ class AutonomousNavigator:
         self._last_cmd_fwd_m_s: float = 0.0
         self._last_cmd_turn_rad_s: float = 0.0
         self._fault_reason: str | None = None
+        self._hold_until = 0.0
+        self._blocked_since: float | None = None
+        self._reason = ""
 
     @property
     def state(self) -> NavState:
         return self._state
+
+    def set_speed_limits(self, forward: float, turn: float) -> None:
+        if self._state != NavState.INACTIVE:
+            raise RuntimeError("Stop the task before selecting a gait")
+        self._config.max_forward_m_s = forward
+        self._config.max_turn_rad_s = turn
+
+    def rescan(self) -> None:
+        """After a sensor interruption, discard the unverified pivot and scan again."""
+        if self._state in (NavState.SEARCH, NavState.APPROACH):
+            self._motion_phase = _MotionPhase.SCANNING
+            self._t_scan_start = None
+            self._pivot_plan = None
+            self._scan_is_initial = False
+            self._straight_hold_yaw = None
+            self._blocked_since = None
+            self._goal_approach.reset()
+            self._state = NavState.SEARCH
 
     def reconfigure(
         self,
@@ -264,6 +295,9 @@ class AutonomousNavigator:
         self._last_cmd_fwd_m_s = 0.0
         self._last_cmd_turn_rad_s = 0.0
         self._fault_reason = None
+        self._hold_until = 0.0
+        self._blocked_since = None
+        self._reason = ""
         self._goal_approach.reset()
         if self._billiard is not None:
             self._billiard.reset()
@@ -318,6 +352,9 @@ class AutonomousNavigator:
                 self._fault_reason = f"{sensor_name} invalid timestamp ({raw_ts!r})"
                 return False
             age = float(t_now) - float(ts)
+            if age < -0.05:
+                self._fault_reason = f"{sensor_name} timestamp in future"
+                return False
             if age > timeout:
                 self._fault_reason = f"{sensor_name} stale ({age:.2f}s > {timeout:.2f}s)"
                 return False
@@ -433,12 +470,12 @@ class AutonomousNavigator:
         if self._state in (
             NavState.INACTIVE,
             NavState.GOAL_REACHED,
+            NavState.GOAL_BLOCKED,
             NavState.FAULT_STOP,
         ):
             return self._pack_output(0.0, 0.0, t_now)
 
         # 2. Optional sensor freshness watchdog
-        # consider removing
         if self._config.sensor_timeout_s is not None and not self._are_sensors_fresh(
             timestamps, t_now
         ):
@@ -455,6 +492,18 @@ class AutonomousNavigator:
 
         if self._state == NavState.GOAL_REACHED:
             self._record_min_front_dist(point_cloud)
+            # A lidar return on the marker face is expected. Tape before the
+            # marker is a boundary even when the two are only centimetres apart.
+            if self._motion_phase == _MotionPhase.SCANNING and self._scan_enabled():
+                if self._t_scan_start is None:
+                    self._t_scan_start = t_now
+                if t_now - self._t_scan_start < (self._config.scan_duration_s or 0.0):
+                    self._state = NavState.APPROACH
+                    return self._pack_output(0.0, 0.0, t_now)
+            if (self._avoidance.tape_before_goal(point_cloud, goal_status.distance_m)
+                    or (self._last_min_front_dist_m is not None
+                        and self._last_min_front_dist_m < goal_status.distance_m - 0.04)):
+                self._state = NavState.GOAL_BLOCKED
             return self._pack_output(0.0, 0.0, t_now)
         if self._state == NavState.APPROACH:
             self._straight_hold_yaw = None
@@ -462,13 +511,28 @@ class AutonomousNavigator:
                 self._billiard.clear_heading()
             if prev_state == NavState.SEARCH:
                 self._latched_turn_sign = None
-                if self._motion_phase == _MotionPhase.PIVOTING:
+                if self._motion_phase in (_MotionPhase.PIVOTING, _MotionPhase.SETTLING):
                     self._motion_phase = _MotionPhase.DRIVING
                     self._pivot_plan = None
                     self._last_heading = None
                     self._reset_pivot_trackers()
 
-        # 4. SCANNING
+                if self._scan_enabled() and (self._last_cmd_fwd_m_s or self._last_cmd_turn_rad_s):
+                    self._hold_until = t_now + self._config.settle_s
+            seen = self._goal_approach.last_seen_t
+            if seen is None or t_now - seen > self._config.target_hold_s:
+                # A predicted marker remains visible on the map. Do not walk blind.
+                if seen is not None and t_now - seen > self._config.t_lost_timeout_s:
+                    self.rescan()
+                self._reason = "Marker out of view, waiting to reacquire"
+                return self._pack_output(0.0, 0.0, t_now)
+            if t_now < self._hold_until:
+                self._reason = "Marker acquired, settling before alignment"
+                return self._pack_output(0.0, 0.0, t_now)
+        elif prev_state == NavState.APPROACH:
+            self.rescan()
+        self._reason = ""
+        # 4. Scan before entering the next corridor.
         eval_cloud = point_cloud
         after_post_turn_scan = False
         if self._motion_phase == _MotionPhase.SCANNING:
@@ -499,8 +563,23 @@ class AutonomousNavigator:
         # 5. PIVOTING
         self._record_min_front_dist(eval_cloud)
         target_yaw = self._compute_target_yaw(odom_pose, goal_status)
+        if self._motion_phase == _MotionPhase.SETTLING:
+            if t_now < self._hold_until:
+                return self._pack_output(0.0, 0.0, t_now)
+            self._motion_phase = _MotionPhase.PIVOTING
+            self._reset_pivot_trackers(odom_pose, t_now)
         if self._motion_phase == _MotionPhase.PIVOTING:
+            if self._config.avoidance_phase == 1 and self._avoidance.turn_obstructed(eval_cloud):
+                self._fault_reason = "Obstacle or tape inside turning footprint. Reposition before restarting"
+                self._state = NavState.FAULT_STOP
+                return self._pack_output(0.0, 0.0, t_now)
             self._straight_hold_yaw = None
+            if self._pivot_start_t is not None and self._pivot_plan is not None:
+                target = self._pivot_plan.target_angle_rad
+                if target is not None and t_now - self._pivot_start_t > 3.0 + 2.0 * target / self._config.max_turn_rad_s:
+                    self._fault_reason = "Turn timeout. Check IMU yaw and foot traction"
+                    self._state = NavState.FAULT_STOP
+                    return self._pack_output(0.0, 0.0, t_now)
             if self._is_pivot_complete(eval_cloud, odom_pose, target_yaw, t_now):
                 self._last_heading = None
                 self._pivot_plan = None
@@ -537,6 +616,20 @@ class AutonomousNavigator:
         else:
             self._straight_hold_yaw = None
 
+        # A marker to one side takes priority over an obstacle straight ahead
+        # when there is room for the robot to rotate in place.
+        cfg = self._config
+        if in_approach and cfg.avoidance_phase == 1 and target_yaw is not None and (
+            abs(target_yaw) > math.radians(cfg.phase1_goal_align_tol_deg)
+        ):
+            if self._avoidance.turn_obstructed(eval_cloud):
+                self._state = NavState.GOAL_BLOCKED
+                self._reason = "Obstacle or tape inside turning footprint"
+                return self._pack_output(0.0, 0.0, t_now)
+            self._blocked_since = None
+            self._reason = "Aligning with marker"
+            rate = max(0.22, abs(target_yaw) * cfg.phase1_kp_turn)
+            return self._pack_output(0.0, math.copysign(rate, target_yaw), t_now)
         result = self._avoidance.compute_drive(
             eval_cloud,
             target_yaw,
@@ -549,7 +642,12 @@ class AutonomousNavigator:
             cmd, chosen_heading = result
             self._latched_turn_sign = None
             self._last_heading = chosen_heading
-            return self._pack_output(cmd.forward_m_s, cmd.turn_rad_s, t_now)
+            self._blocked_since = None
+            speed = cmd.forward_m_s
+            if in_approach and cfg.avoidance_phase == 1:
+                remaining = goal_status.distance_m - cfg.arrival_threshold_m
+                speed = min(speed, max(cfg.min_walk_m_s, remaining / 1.5))
+            return self._pack_output(speed, cmd.turn_rad_s, t_now)
 
         self._last_heading = None
         self._straight_hold_yaw = None
@@ -560,6 +658,11 @@ class AutonomousNavigator:
                 self._blocked_in_approach = False
             else:
                 self._blocked_in_approach = True
+                self._reason = "Obstacle or red boundary blocks the goal"
+                if self._blocked_since is None:
+                    self._blocked_since = t_now
+                elif t_now - self._blocked_since >= cfg.blocked_confirm_s:
+                    self._state = NavState.GOAL_BLOCKED
             return self._pack_output(0.0, 0.0, t_now)
 
         latched_hint = self._latched_turn_sign if after_post_turn_scan else None
@@ -573,6 +676,10 @@ class AutonomousNavigator:
         self._pivot_plan = plan
         self._latched_turn_sign = plan.turn_sign
         self._reset_pivot_trackers(odom_pose, t_now)
+        if cfg.avoidance_phase == 1 and self._scan_enabled():
+            self._hold_until = t_now + cfg.settle_s
+            self._motion_phase = _MotionPhase.SETTLING
+            return self._pack_output(0.0, 0.0, t_now)
         self._motion_phase = _MotionPhase.PIVOTING
         return self._pack_output(
             0.0, plan.turn_sign * self._config.max_turn_rad_s, t_now
@@ -605,6 +712,8 @@ class AutonomousNavigator:
         dbg: dict[str, Any] = {
             "state": state.value,
             "motion_phase": motion_phase.value,
+            "reason": self._reason,
+            "turn_sign": self._latched_turn_sign,
             "scan_time_remaining_s": round(scan_remaining, 4),
             "min_front_dist_m": (
                 round(min_front, 4)
