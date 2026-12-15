@@ -37,7 +37,7 @@ DEFAULT_LAB_HIGH = np.array([255, 255, 255], dtype=np.uint8)
 MIN_CONTOUR_AREA = 300
 CONTOUR_STEP_PX = 8
 FLOOR_GRID_RES_M = 0.02  # Downsample to evenly spaced 2 cm 2D floor points
-MIN_RANGE_M = 0.05
+MIN_RANGE_M = 0.18
 MAX_RANGE_M = 1.20
 MAX_LATERAL_M = 0.80
 

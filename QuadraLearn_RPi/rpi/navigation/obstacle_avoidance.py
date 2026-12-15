@@ -133,7 +133,8 @@ class _BaseAvoidance:
         x = xy[:, 0]
         y = xy[:, 1]
         r_safe = self._config.robot_half_width_m + self._config.safety_margin_m
-        mask = (x >= 0.0) & (np.abs(y) <= r_safe)
+        min_x = float(getattr(self._config, "min_front_x_m", 0.0))
+        mask = (x >= min_x) & (np.abs(y) <= r_safe)
         if not np.any(mask):
             return math.inf
         return float(np.min(np.hypot(x[mask], y[mask])))
@@ -268,7 +269,10 @@ class VfhAvoidance(_BaseAvoidance):
         x = xy[:, 0]
         y = xy[:, 1]
         r_max = self._config.front_edge_offset_m + self._config.range_gate_m
-        mask = (x >= 0.0) & (np.hypot(x, y) <= r_max)
+        r_safe = self._config.robot_half_width_m + self._config.safety_margin_m
+        min_x = float(getattr(self._config, "min_front_x_m", 0.0))
+        under_chassis = (x < min_x) & (np.abs(y) <= r_safe)
+        mask = (x >= 0.0) & (~under_chassis) & (np.hypot(x, y) <= r_max)
         return xy[mask]
 
     def _build_blocked_sectors(self, range_gated_xy: np.ndarray) -> list[bool]:
@@ -370,7 +374,8 @@ class VfhAvoidance(_BaseAvoidance):
         if len(range_gated_xy) > 0:
             x = range_gated_xy[:, 0]
             y = range_gated_xy[:, 1]
-            mask = np.abs(y) <= r_safe
+            min_x = float(getattr(self._config, "min_front_x_m", 0.0))
+            mask = (x >= min_x) & (np.abs(y) <= r_safe)
             if np.any(mask):
                 d_front = float(np.min(np.hypot(x[mask], y[mask])))
         denom_d = r_max - r_hard_stop

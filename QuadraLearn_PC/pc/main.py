@@ -12,7 +12,7 @@ from .point_cloud_visualizer import PointCloudVisualizer, VisualizerConfig
 from .telemetry_receiver import PCWifiReceiver, ReceiverConfig
 from .teleop_sender import PCTeleopSender, TeleopSenderConfig
 
-DEFAULT_RPI_IP: str = "172.20.10.2"
+DEFAULT_RPI_IP: str = "172.20.10.7"
 DEFAULT_TELEMETRY_PORT: int = 5005
 DEFAULT_TELEOP_PORT: int = 5006
 DEFAULT_CMD_PORT: int = 5007
@@ -31,10 +31,18 @@ __all__ = [
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for telemetry visualizer, teleop, and HTTP operator."""
     bool_act = argparse.BooleanOptionalAction
-    p = argparse.ArgumentParser(description="QuadraLearn PC visualizer, teleop, and operator.")
+    p = argparse.ArgumentParser(
+        description="QuadraLearn PC visualizer, teleop, and operator."
+    )
     p.add_argument("--rpi-ip", type=str, default=DEFAULT_RPI_IP)
     p.add_argument("--telemetry", action=bool_act, default=True)
-    p.add_argument("--telemetry-port", "--port", dest="telemetry_port", type=int, default=DEFAULT_TELEMETRY_PORT)
+    p.add_argument(
+        "--telemetry-port",
+        "--port",
+        dest="telemetry_port",
+        type=int,
+        default=DEFAULT_TELEMETRY_PORT,
+    )
     p.add_argument("--bind-ip", type=str, default="0.0.0.0")
     p.add_argument("--max-range", type=float, default=0.8)
     p.add_argument("--teleop", action=bool_act, default=False)
@@ -50,7 +58,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         p.error("--rpi-ip must be non-empty")
     if a.telemetry and not a.bind_ip:
         p.error("--bind-ip must be non-empty")
-    for flag, val in (("--telemetry-port", a.telemetry_port), ("--teleop-port", a.teleop_port), ("--cmd-port", a.cmd_port)):
+    for flag, val in (
+        ("--telemetry-port", a.telemetry_port),
+        ("--teleop-port", a.teleop_port),
+        ("--cmd-port", a.cmd_port),
+    ):
         if not (1 <= val <= 65535):
             p.error(f"{flag} must be between 1 and 65535")
     if not math.isfinite(a.max_range) or a.max_range <= 0.0:
@@ -80,27 +92,44 @@ def run(
 
     try:
         if telemetry:
-            receiver = PCWifiReceiver(ReceiverConfig(bind_ip=bind_ip.strip(), port=telemetry_port))
-            visualizer = PointCloudVisualizer(VisualizerConfig(max_range_m=float(max_range)))
+            receiver = PCWifiReceiver(
+                ReceiverConfig(bind_ip=bind_ip.strip(), port=telemetry_port)
+            )
+            visualizer = PointCloudVisualizer(
+                VisualizerConfig(max_range_m=float(max_range))
+            )
             receiver.start()
             visualizer.start_visualization()
             if client is not None:
                 threading.Thread(
                     target=run_operator_repl,
                     args=(client,),
-                    kwargs={"teleop_port": teleop_port, "start_in_teleop": teleop, "stop_event": stop_event},
+                    kwargs={
+                        "teleop_port": teleop_port,
+                        "start_in_teleop": teleop,
+                        "stop_event": stop_event,
+                    },
                     name="OperatorREPL",
                     daemon=True,
                 ).start()
             elif teleop:
-                teleop_sender = PCTeleopSender(TeleopSenderConfig(rpi_ip=rpi_ip, port=teleop_port))
+                teleop_sender = PCTeleopSender(
+                    TeleopSenderConfig(rpi_ip=rpi_ip, port=teleop_port)
+                )
                 teleop_sender.start(stop_event=stop_event)
             while visualizer.is_open() and not stop_event.is_set():
                 visualizer.update_graph(receiver.receive())
         elif client is not None:
-            run_operator_repl(client, teleop_port=teleop_port, start_in_teleop=teleop, stop_event=stop_event)
+            run_operator_repl(
+                client,
+                teleop_port=teleop_port,
+                start_in_teleop=teleop,
+                stop_event=stop_event,
+            )
         elif teleop:
-            teleop_sender = PCTeleopSender(TeleopSenderConfig(rpi_ip=rpi_ip, port=teleop_port))
+            teleop_sender = PCTeleopSender(
+                TeleopSenderConfig(rpi_ip=rpi_ip, port=teleop_port)
+            )
             teleop_sender.start(stop_event=stop_event)
             while not stop_event.is_set():
                 stop_event.wait(0.2)
@@ -123,9 +152,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         a = parse_args(argv)
         run(
-            rpi_ip=a.rpi_ip, telemetry=a.telemetry, telemetry_port=a.telemetry_port,
-            bind_ip=a.bind_ip, max_range=a.max_range, teleop=a.teleop,
-            teleop_port=a.teleop_port, operator=a.operator, cmd_port=a.cmd_port,
+            rpi_ip=a.rpi_ip,
+            telemetry=a.telemetry,
+            telemetry_port=a.telemetry_port,
+            bind_ip=a.bind_ip,
+            max_range=a.max_range,
+            teleop=a.teleop,
+            teleop_port=a.teleop_port,
+            operator=a.operator,
+            cmd_port=a.cmd_port,
         )
     except KeyboardInterrupt:
         pass

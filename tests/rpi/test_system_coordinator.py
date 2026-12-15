@@ -408,8 +408,13 @@ class TestSystemCoordinator(unittest.TestCase):
         captured_config: list[Esp32InterfaceConfig | None] = []
 
         class _FakeCam:
-            def __init__(self, target_hz: float, imu_provider: object = None) -> None:
-                del target_hz, imu_provider
+            def __init__(
+                self,
+                target_hz: float = 8.0,
+                imu_provider: object = None,
+                config: object = None,
+            ) -> None:
+                del target_hz, imu_provider, config
 
             def start(self) -> None:
                 events.append("cam_start")
@@ -782,8 +787,13 @@ class TestSystemCoordinator(unittest.TestCase):
 
     def test_rpi_main_locomotion_sink_dry_run_and_safe_teardown(self) -> None:
         class _Cam:
-            def __init__(self, target_hz: float, imu_provider: object = None) -> None:
-                del target_hz, imu_provider
+            def __init__(
+                self,
+                target_hz: float = 8.0,
+                imu_provider: object = None,
+                config: object = None,
+            ) -> None:
+                del target_hz, imu_provider, config
 
             def start(self) -> None:
                 pass
@@ -872,6 +882,97 @@ class TestSystemCoordinator(unittest.TestCase):
         self.assertEqual(esp_dry.paused, 0)
         self.assertEqual(esp_dry.stopped, 0)
         self.assertEqual(esp_dry.disabled_pwm, 0)
+
+    def test_rpi_main_wires_camera_config_and_exposes_nav_debug_in_status(self) -> None:
+        from rpi.config import CameraConfig, RobotConfig
+
+        captured_cam_cfg: list[object] = []
+        created_servers: list[CommandServer] = []
+        fetched_status: list[dict[str, object]] = []
+
+        class _SpyCam:
+            def __init__(
+                self,
+                target_hz: float = 8.0,
+                imu_provider: object = None,
+                config: object = None,
+            ) -> None:
+                del target_hz, imu_provider
+                captured_cam_cfg.append(config)
+
+            def start(self) -> None:
+                pass
+
+            def get_latest(self) -> tuple[GoalObservation, PointCloud]:
+                t = rpi_main.time.monotonic()
+                return (
+                    GoalObservation(detected=True, x=0.50, y=0.0, marker_id=3, timestamp=t),
+                    PointCloud.from_xy(np.array([[0.45, 0.05]]), PointTag.BOUNDARY, t),
+                )
+
+            def stop(self) -> None:
+                pass
+
+        orig_cmd_server = rpi_main.CommandServer
+
+        def _capture_server(
+            bind_ip: str,
+            port: int,
+            status_fn: object,
+            cmd_fn: object,
+        ) -> CommandServer:
+            srv = orig_cmd_server(bind_ip, port, status_fn, cmd_fn)  # type: ignore[arg-type]
+            created_servers.append(srv)
+            return srv
+
+        def _fetch_then_stop(_sleep_s: float) -> None:
+            srv = created_servers[0]
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{srv.bound_port}/status", timeout=2.0
+            ) as resp:
+                raw = resp.read().decode("utf-8")
+                parsed = json.loads(raw)
+                # Confirm strict JSON serialization (no NaN/Infinity).
+                json.dumps(parsed, allow_nan=False)
+                fetched_status.append(parsed)
+            raise KeyboardInterrupt
+
+        cfg = RobotConfig()
+        with (
+            mock.patch.object(rpi_main, "CameraInterface", _SpyCam),
+            mock.patch.object(rpi_main, "CommandServer", side_effect=_capture_server),
+            mock.patch.object(rpi_main.time, "sleep", side_effect=_fetch_then_stop),
+        ):
+            rpi_main.run(
+                hz=10.0,
+                initial_mode="autonomous",
+                enable_telemetry=False,
+                enable_teleop=False,
+                enable_cmd_server=True,
+                cmd_bind_ip="127.0.0.1",
+                cmd_port=0,
+                config=cfg,
+            )
+
+        self.assertEqual(len(captured_cam_cfg), 1)
+        self.assertIsInstance(captured_cam_cfg[0], CameraConfig)
+        self.assertEqual(captured_cam_cfg[0], cfg.camera)
+        assert isinstance(captured_cam_cfg[0], CameraConfig)
+        self.assertAlmostEqual(captured_cam_cfg[0].min_range_m, 0.18)
+
+        self.assertEqual(len(fetched_status), 1)
+        st = fetched_status[0]
+        self.assertIn("nav_debug", st)
+        nd = st["nav_debug"]
+        assert isinstance(nd, dict)
+        self.assertEqual(nd["state"], "SEARCH")
+        self.assertIn("motion_phase", nd)
+        self.assertIn("min_front_dist_m", nd)
+        self.assertAlmostEqual(float(nd["r_hard_m"]), 0.31)
+        self.assertFalse(nd["blocked_in_approach"])
+        self.assertEqual(nd["obs_count"], 0)
+        self.assertEqual(nd["bnd_count"], 1)
+        self.assertIsNone(nd["fault_reason"])
 
     def test_camera_interface_import_runtime_skip_when_picamera2_missing(self) -> None:
         try:

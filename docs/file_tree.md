@@ -2,7 +2,6 @@
 ```
 Quadruped_System
 ├─ docs
-│  ├─ file_tree.md
 │  ├─ module_manuals
 │  │  ├─ COORDINATOR.md
 │  │  ├─ OBSTACLE_MEMORY.md
@@ -10,8 +9,7 @@ Quadruped_System
 │  │  ├─ RPI_PC_WIFI_COMM.md
 │  │  ├─ SEARCH_ALGORITHM.md
 │  │  └─ VISUALIZER.md
-│  ├─ ODOMETRY_INTERFACE.md
-│  └─ TODO.md
+│  └─ ODOMETRY_INTERFACE.md
 ├─ pyproject.toml
 ├─ QuadraLearn_ESP32
 │  ├─ include
@@ -24,6 +22,8 @@ Quadruped_System
 │  │  │     ├─ internal
 │  │  │     │  ├─ locomotion_protocol.cpp
 │  │  │     │  ├─ locomotion_protocol.h
+│  │  │     │  ├─ luna_protocol.cpp
+│  │  │     │  ├─ luna_protocol.h
 │  │  │     │  ├─ odometry_protocol.cpp
 │  │  │     │  ├─ odometry_protocol.h
 │  │  │     │  ├─ sensor_protocol.cpp
@@ -100,8 +100,6 @@ Quadruped_System
 │  │  │     ├─ internal
 │  │  │     │  ├─ luna_projection.cpp
 │  │  │     │  ├─ luna_projection.h
-│  │  │     │  ├─ luna_protocol_draft.cpp
-│  │  │     │  ├─ luna_protocol_draft.h
 │  │  │     │  ├─ luna_servo_hw.cpp
 │  │  │     │  ├─ luna_servo_hw.h
 │  │  │     │  ├─ tf_luna_uart.cpp
@@ -172,7 +170,6 @@ Quadruped_System
 │  │  │  │  ├─ leg_visualization_app.cpp
 │  │  │  │  ├─ leg_visualization_app.h
 │  │  │  │  └─ visualization_settings.h
-│  │  │  ├─ luna_calibration
 │  │  │  ├─ main.cpp
 │  │  │  ├─ servo_test
 │  │  │  │  ├─ servo_test_app.cpp
@@ -233,6 +230,7 @@ Quadruped_System
 ├─ QuadraLearn_PC
 │  ├─ pc
 │  │  ├─ main.py
+│  │  ├─ operator.py
 │  │  ├─ point_cloud_visualizer.py
 │  │  ├─ telemetry_contracts.py
 │  │  ├─ telemetry_receiver.py
@@ -264,6 +262,7 @@ Quadruped_System
 │  │  └─ test_09_autonomous_search_task.py
 │  ├─ requirements.txt
 │  └─ rpi
+│     ├─ config.py
 │     ├─ contracts.py
 │     ├─ coordinator
 │     │  ├─ system_coordinator.py
@@ -281,6 +280,7 @@ Quadruped_System
 │     │  ├─ obstacle_avoidance.py
 │     │  └─ __init__.py
 │     ├─ pc_comm
+│     │  ├─ command_server.py
 │     │  ├─ telemetry_sender.py
 │     │  ├─ teleop_receiver.py
 │     │  └─ __init__.py
@@ -310,6 +310,7 @@ Quadruped_System
    │  ├─ test_position_estimator.cpp
    │  └─ test_yaw_estimator.cpp
    ├─ pc
+   │  └─ test_operator.py
    └─ rpi
       ├─ test_contracts_coordinator.py
       ├─ test_coordinator_integration.py

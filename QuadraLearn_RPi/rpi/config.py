@@ -128,7 +128,7 @@ class CameraConfig:
     floor_grid_res_m: float = (
         0.02  # 2D floor grid cell size for boundary downsampling [m]
     )
-    min_range_m: float = 0.05  # Minimum accepted forward projection distance [m]
+    min_range_m: float = 0.18  # Minimum accepted forward projection distance [m]
     max_range_m: float = 1.20  # Maximum accepted forward projection distance [m]
     max_lateral_m: float = 0.80  # Maximum accepted lateral projection distance [m]
 
@@ -171,8 +171,8 @@ def default_esp32_config() -> Esp32InterfaceConfig:
 
 def default_memory_config() -> ObstacleMemoryConfig:
     return ObstacleMemoryConfig(
-        t_decay_s=20,  # Max age of stored obstacle/boundary points [s]
-        memory_max_range_m=1.0,  # Max body-frame radius to accept/keep points [m]
+        t_decay_s=7.0,  # Max age of stored obstacle/boundary points [s]
+        memory_max_range_m=2.0,  # Max body-frame radius to accept/keep points [m]
         r_merge_m=0.01,  # Spatial deduplication merge radius [m]
         max_obstacle_points=500,  # Hard capacity cap for LiDAR obstacle buffer [pts]
         max_boundary_points=500,  # Hard capacity cap for camera boundary buffer [pts]
@@ -188,10 +188,11 @@ def default_navigation_config() -> NavigationConfig:
         max_turn_rad_s=0.060,  # Max autonomous yaw turn rate [rad/s]
         robot_half_width_m=FULL_FOOTPRINT_HALF_WIDTH_M,  # Standing footprint half-width [m]
         front_edge_offset_m=FRONT_EDGE_OFFSET_M,  # Body center to front sensor tip [m]
-        sensor_timeout_s=0.50,  # Max allowed sensor staleness before FAULT_STOP [s]
+        min_front_x_m=CHASSIS_HALF_LENGTH_M,  # Ignore under-chassis/torso points in frontal check [m]
+        sensor_timeout_s=1.0,  # Max allowed sensor staleness before FAULT_STOP [s]
         avoidance_phase=1,  # 1 = Walk-Stop-Turn, 2 = VFH+ [1|2]
         scan_duration_s=2.0,  # Stationary LiDAR/camera scan dwell after pivot [s]
-        hard_stop_m=0.10,  # Hard stop clearance ahead of front_edge_offset_m [m]
+        hard_stop_m=0.15,  # Hard stop clearance ahead of front_edge_offset_m [m]
         safety_margin_m=0.01,  # Extra lateral inflation beyond robot_half_width_m [m]
         odometry_shifting=True,  # Whether memory points shift with odometry [bool]
         # Straight-Line Yaw Compensation
@@ -208,7 +209,7 @@ def default_navigation_config() -> NavigationConfig:
         phase1_stop_dist_m=0.20,  # Slowdown/stop clearance ahead of front edge [m]
         phase1_resume_dist_m=0.30,  # Post-scan clearance required to resume [m]
         phase1_min_turn_deg=45.0,  # Minimum random pivot angle [deg]
-        phase1_max_turn_deg=120.0,  # Maximum random pivot angle [deg]
+        phase1_max_turn_deg=135.0,  # Maximum random pivot angle [deg]
         phase1_kp_turn=1.0,  # Proportional turn gain toward goal bearing [1/s]
         phase1_gradual_slowdown=True,  # Taper speed between r_stop and r_hard [bool]
         phase1_goal_align_tol_deg=10.0,  # Heading error above which robot turns in place [deg]
@@ -238,7 +239,7 @@ def default_manual_goal_config() -> ManualGoalConfig:
         distance_tolerance_m=0.02,  # Closed-loop distance completion tolerance [m]
         angle_tolerance_rad=0.05,  # Closed-loop yaw completion tolerance [rad]
         enable_yaw_compensation=True,  # Stabilize straight manual walks with odom yaw [bool]
-        yaw_kp=0.85,  # Proportional gain for straight-line yaw hold [rad/s per rad]
+        yaw_kp=1.0,  # Proportional gain for straight-line yaw hold [rad/s per rad]
         max_yaw_correction_rad_s=0.045,  # Clamp on straight-line yaw correction [rad/s]
         prefer_odom_yaw=True,  # Prefer closed-loop odom yaw on pure turns when live [bool]
         open_loop_distance_scale=1.0,  # Multiplier on open-loop walk time (Stage 6 ~1.25)

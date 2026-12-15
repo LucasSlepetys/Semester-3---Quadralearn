@@ -51,6 +51,33 @@ class GoalApproach:
         self._goal_active = True
         self._goal_reached = True
 
+    def get_debug_state(self) -> dict[str, Any]:
+        active = self._goal_active
+        reached = self._goal_reached
+        blind = self._in_blind_zone
+        gx, gy = self._gx, self._gy
+        if active and math.isfinite(gx) and math.isfinite(gy):
+            dist = math.hypot(gx, gy)
+            yaw_deg = math.degrees(math.atan2(gy, gx))
+            return {
+                "goal_active": True,
+                "goal_reached": reached,
+                "in_blind_zone": blind,
+                "goal_x_m": round(gx, 4),
+                "goal_y_m": round(gy, 4),
+                "goal_dist_m": round(dist, 4) if math.isfinite(dist) else None,
+                "goal_yaw_deg": round(yaw_deg, 2) if math.isfinite(yaw_deg) else None,
+            }
+        return {
+            "goal_active": False,
+            "goal_reached": reached,
+            "in_blind_zone": blind,
+            "goal_x_m": None,
+            "goal_y_m": None,
+            "goal_dist_m": None,
+            "goal_yaw_deg": None,
+        }
+
     def _compute_planar_delta(
         self, odom_pose: OdomPose | None
     ) -> tuple[float, float, float]:

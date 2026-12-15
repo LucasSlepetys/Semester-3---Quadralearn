@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import unittest
 
@@ -152,6 +153,8 @@ class TestAutonomousSearchTask(unittest.TestCase):
         self.assertEqual(res.command.forward_m_s, 0.0)
         self.assertEqual(res.command.turn_rad_s, 0.0)
         self.assertEqual(res.command.source, "COORDINATOR")
+        self.assertIn("camera stale", res.message)
+        self.assertIn("0.50s", res.message)
 
 
 class TestManualGoalTask(unittest.TestCase):
@@ -489,12 +492,16 @@ class TestPass2ConfigYawAndBlockedApproach(unittest.TestCase):
         cfg = RobotConfig()
         self.assertAlmostEqual(cfg.camera.cam_height_m, 0.1932)
         self.assertAlmostEqual(cfg.camera.cam_x_offset_m, 0.1687)
+        self.assertAlmostEqual(cfg.camera.min_range_m, 0.18)
+        self.assertAlmostEqual(cfg.memory.t_decay_s, 7.0)
         self.assertAlmostEqual(cfg.navigation.front_edge_offset_m, 0.21)
+        self.assertAlmostEqual(cfg.navigation.min_front_x_m, 0.1515)
+        self.assertAlmostEqual(cfg.navigation.sensor_timeout_s or 0.0, 1.0)
         self.assertAlmostEqual(cfg.navigation.robot_half_width_m, 0.135)
         self.assertAlmostEqual(cfg.navigation.hard_stop_m, 0.10)
         self.assertAlmostEqual(cfg.navigation.phase1_stop_dist_m, 0.20)
         self.assertAlmostEqual(cfg.navigation.phase1_resume_dist_m, 0.30)
-        self.assertAlmostEqual(cfg.navigation.cam_blind_trigger_m, 0.35)
+        self.assertAlmostEqual(cfg.navigation.cam_blind_trigger_m, 0.40)
         self.assertAlmostEqual(cfg.navigation.arrival_threshold_m, 0.20)
         self.assertAlmostEqual(cfg.navigation.goal_blocked_arrival_m, 0.25)
         self.assertEqual(cfg.initial_mode, "idle")
@@ -509,6 +516,8 @@ class TestPass2ConfigYawAndBlockedApproach(unittest.TestCase):
             CameraConfig(min_range_m=1.2, max_range_m=1.0)
         with self.assertRaises(ValueError):
             RobotConfig(initial_mode="invalid")
+        with self.assertRaises(ValueError):
+            NavigationConfig(min_front_x_m=-0.05)
 
     def test_straight_line_odom_yaw_compensation_phase1_and_phase2(self) -> None:
         for phase in (1, 2):
@@ -587,6 +596,111 @@ class TestPass2ConfigYawAndBlockedApproach(unittest.TestCase):
                 self.assertEqual(cmd.forward_m_s, 0.0)
                 self.assertEqual(cmd.turn_rad_s, 0.0)
                 self.assertEqual(nav.get_debug_state()["motion_phase"], "DRIVING")
+
+    def test_under_chassis_point_does_not_deadlock_approach_and_real_block_recovers(
+        self,
+    ) -> None:
+        from rpi.config import CHASSIS_HALF_LENGTH_M
+
+        under_chassis = PointCloud.from_xy(
+            np.array([[0.10, 0.02], [0.05, -0.08]]), PointTag.BOUNDARY, 1.0
+        )
+        frontal_block = PointCloud.from_xy(
+            np.array([[0.25, 0.0]]), PointTag.OBSTACLE, 1.1
+        )
+        for phase in (1, 2):
+            with self.subTest(phase=phase):
+                nav = AutonomousNavigator(
+                    NavigationConfig(
+                        avoidance_phase=phase,
+                        scan_duration_s=0.0,
+                        entry_debounce_frames=1,
+                        min_front_x_m=CHASSIS_HALF_LENGTH_M,
+                    )
+                )
+                # INACTIVE debug state serializes cleanly.
+                json.dumps(nav.get_debug_state(), allow_nan=False)
+
+                nav.start()
+                goal1 = GoalObservation(True, x=0.50, y=0.0, marker_id=1, timestamp=1.0)
+                cmd1 = nav.step(under_chassis, None, goal1, {"camera": 1.0}, 1.0)
+                self.assertEqual(nav.state, NavState.APPROACH)
+                self.assertGreater(cmd1.forward_m_s, 0.0)
+                dbg1 = nav.get_debug_state()
+                self.assertFalse(dbg1["blocked_in_approach"])
+                self.assertIsNone(dbg1["min_front_dist_m"])
+                self.assertAlmostEqual(dbg1["goal_dist_m"], 0.50, places=3)
+                self.assertAlmostEqual(dbg1["goal_yaw_deg"], 0.0, places=1)
+                json.dumps(dbg1, allow_nan=False)
+
+                # Genuine obstacle at x=0.25 inside [0.1515, 0.31] triggers hard stop.
+                goal2 = GoalObservation(True, x=0.50, y=0.0, marker_id=1, timestamp=1.1)
+                cmd2 = nav.step(frontal_block, None, goal2, {"camera": 1.1}, 1.1)
+                self.assertEqual(nav.state, NavState.APPROACH)
+                self.assertEqual(cmd2.forward_m_s, 0.0)
+                self.assertEqual(cmd2.turn_rad_s, 0.0)
+                dbg2 = nav.get_debug_state()
+                self.assertTrue(dbg2["blocked_in_approach"])
+                self.assertAlmostEqual(dbg2["min_front_dist_m"], 0.25, places=3)
+                self.assertAlmostEqual(dbg2["r_hard_m"], 0.31, places=3)
+                json.dumps(dbg2, allow_nan=False)
+
+                # Clearing obstacle resumes forward motion.
+                goal3 = GoalObservation(True, x=0.50, y=0.0, marker_id=1, timestamp=1.2)
+                cmd3 = nav.step(PointCloud.empty(1.2), None, goal3, {"camera": 1.2}, 1.2)
+                self.assertEqual(nav.state, NavState.APPROACH)
+                self.assertGreater(cmd3.forward_m_s, 0.0)
+                dbg3 = nav.get_debug_state()
+                self.assertFalse(dbg3["blocked_in_approach"])
+                self.assertIsNone(dbg3["min_front_dist_m"])
+                self.assertGreater(dbg3["last_cmd_fwd_m_s"], 0.0)
+                json.dumps(dbg3, allow_nan=False)
+
+    def test_navigator_debug_state_json_safe_and_fault_reason_details(self) -> None:
+        nav = AutonomousNavigator(
+            NavigationConfig(
+                avoidance_phase=1,
+                scan_duration_s=0.0,
+                entry_debounce_frames=1,
+                sensor_timeout_s=0.50,
+            )
+        )
+        nav.start()
+
+        # SEARCH with empty cloud (min_front_dist_m == None, not inf).
+        nav.step(PointCloud.empty(1.0), None, None, {"camera": 1.0}, 1.0)
+        dbg_search = nav.get_debug_state()
+        self.assertEqual(dbg_search["state"], "SEARCH")
+        self.assertIsNone(dbg_search["min_front_dist_m"])
+        self.assertFalse(dbg_search["goal_active"])
+        self.assertIsNone(dbg_search["fault_reason"])
+        json.dumps(dbg_search, allow_nan=False)
+
+        # Stale camera -> FAULT_STOP with descriptive fault_reason.
+        nav.step(PointCloud.empty(2.0), None, None, {"camera": 1.2}, 2.0)
+        self.assertEqual(nav.state, NavState.FAULT_STOP)
+        dbg_fault = nav.get_debug_state()
+        self.assertEqual(dbg_fault["state"], "FAULT_STOP")
+        self.assertIsNotNone(dbg_fault["fault_reason"])
+        self.assertIn("camera stale", dbg_fault["fault_reason"])
+        self.assertIn("0.80s > 0.50s", dbg_fault["fault_reason"])
+        json.dumps(dbg_fault, allow_nan=False)
+
+        # Reset clears diagnostics and fault_reason.
+        nav.reset()
+        dbg_reset = nav.get_debug_state()
+        self.assertIsNone(dbg_reset["fault_reason"])
+        self.assertFalse(dbg_reset["blocked_in_approach"])
+        self.assertIsNone(dbg_reset["min_front_dist_m"])
+        json.dumps(dbg_reset, allow_nan=False)
+
+        # Missing timestamps -> descriptive reason.
+        nav.start()
+        nav.step(PointCloud.empty(3.0), None, None, None, 3.0)
+        self.assertEqual(nav.state, NavState.FAULT_STOP)
+        self.assertEqual(
+            nav.get_debug_state()["fault_reason"], "missing sensor timestamps"
+        )
 
     def test_timed_walk_yaw_stabilization_and_pure_turn_prefers_odom_yaw(self) -> None:
         task = ManualGoalTask()

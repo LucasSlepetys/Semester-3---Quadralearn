@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle
 import numpy as np
 
 try:
@@ -43,6 +44,10 @@ class VisualizerConfig:
     boundary_color: str = "red"
     obstacle_marker: str = "^"
     boundary_marker: str = "o"
+    show_hard_stop_box: bool = True
+    hard_stop_half_width_m: float = 0.145
+    hard_stop_min_x_m: float = 0.1515
+    hard_stop_range_m: float = 0.31
 
     def __post_init__(self) -> None:
         max_range: Any = self.max_range_m
@@ -53,6 +58,29 @@ class VisualizerConfig:
             or max_range <= 0.0
         ):
             raise ValueError(f"max_range_m must be finite and > 0, got {max_range!r}")
+        if not isinstance(self.show_hard_stop_box, bool):
+            raise TypeError(
+                f"show_hard_stop_box must be a bool, got {self.show_hard_stop_box!r}"
+            )
+        for name, require_pos in (
+            ("hard_stop_half_width_m", True),
+            ("hard_stop_min_x_m", False),
+            ("hard_stop_range_m", True),
+        ):
+            val: Any = getattr(self, name)
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                or (val <= 0.0 if require_pos else val < 0.0)
+            ):
+                op = "> 0" if require_pos else ">= 0"
+                raise ValueError(f"{name} must be finite and {op}, got {val!r}")
+        if self.hard_stop_min_x_m >= self.hard_stop_range_m:
+            raise ValueError(
+                "hard_stop_min_x_m must be < hard_stop_range_m, "
+                f"got {self.hard_stop_min_x_m!r}, {self.hard_stop_range_m!r}"
+            )
 
 
 class PointCloudVisualizer:
@@ -63,6 +91,9 @@ class PointCloudVisualizer:
         self._closed: bool = False
         self._fig: Any = None
         self._ax: Any = None
+        self._robot_artist: Any = None
+        self._robot_arrow: Any = None
+        self._hard_stop_patch: Any = None
         self._obstacle_artist: Any = None
         self._boundary_artist: Any = None
         self._goal_artist: Any = None
@@ -88,6 +119,7 @@ class PointCloudVisualizer:
             marker=self.config.obstacle_marker,
             s=self.config.point_size,
             c=self.config.obstacle_color,
+            zorder=4,
             label="Obstacle (LiDAR)",
         )
         self._boundary_artist = self._ax.scatter(
@@ -96,6 +128,7 @@ class PointCloudVisualizer:
             marker=self.config.boundary_marker,
             s=self.config.point_size,
             c=self.config.boundary_color,
+            zorder=4,
             label="Boundary (tape)",
         )
         self._goal_artist = self._ax.scatter(
@@ -104,6 +137,7 @@ class PointCloudVisualizer:
             marker="*",
             s=120,
             c="tab:green",
+            zorder=5,
             label="Goal (marker)",
         )
         self._ax.legend(loc="lower right", fontsize="small")
@@ -197,6 +231,9 @@ class PointCloudVisualizer:
         fig = self._fig
         self._fig = None
         self._ax = None
+        self._robot_artist = None
+        self._robot_arrow = None
+        self._hard_stop_patch = None
         self._obstacle_artist = None
         self._boundary_artist = None
         self._goal_artist = None
@@ -220,19 +257,39 @@ class PointCloudVisualizer:
         self._ax.set_ylabel("Forward (+) / Behind (-) [m]")
 
     def _draw_robot(self) -> None:
-        self._ax.plot(
+        if self.config.show_hard_stop_box:
+            r_safe = float(self.config.hard_stop_half_width_m)
+            min_x = float(self.config.hard_stop_min_x_m)
+            r_hard = float(self.config.hard_stop_range_m)
+            self._hard_stop_patch = self._ax.add_patch(
+                Rectangle(
+                    (-r_safe, min_x),
+                    2.0 * r_safe,
+                    r_hard - min_x,
+                    fill=False,
+                    linestyle="--",
+                    edgecolor="orange",
+                    linewidth=1.0,
+                    alpha=0.8,
+                    zorder=1.5,
+                    label="Hard-stop box",
+                )
+            )
+        (self._robot_artist,) = self._ax.plot(
             0.0,
             0.0,
             marker="s",
             markersize=ROBOT_MARKER_SIZE,
             color=ROBOT_COLOR,
             linestyle="none",
+            zorder=2,
             label="Robot",
         )
-        self._ax.annotate(
+        self._robot_arrow = self._ax.annotate(
             "",
             xy=(0.0, ARROW_LENGTH_M),
             xytext=(0.0, 0.0),
+            zorder=3,
             arrowprops={"arrowstyle": "-|>", "color": ROBOT_COLOR, "linewidth": 2},
         )
 

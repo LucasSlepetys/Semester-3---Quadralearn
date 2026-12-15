@@ -139,10 +139,16 @@ class AutonomousSearchTask(BaseTask):
                 nav_state=NavState.GOAL_REACHED,
             )
         if nav_state == NavState.FAULT_STOP:
+            reason = self._navigator.get_debug_state().get("fault_reason")
+            msg = (
+                f"Navigator fault stop: {reason}"
+                if reason
+                else "Navigator fault stop"
+            )
             return TaskStepResult(
                 command=MotionCommand(timestamp=sensors.t_now, source="COORDINATOR"),
                 outcome=TaskOutcome.FAULT,
-                message="Navigator fault stop",
+                message=msg,
                 point_cloud=snapshot,
                 nav_state=NavState.FAULT_STOP,
             )

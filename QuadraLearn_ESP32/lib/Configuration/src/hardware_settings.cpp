@@ -61,10 +61,10 @@ const LunaSettings ROBOT_LUNA_SETTINGS = {
     0,       /* servo_ledc_timer (LEDC_TIMER_0) */
     10,      /* servo_pot_gpio (ADC1_CH9 pan-servo pot) */
 
-    0.20f,   /* min_range_m */
-    8.00f,   /* max_range_m */
-    100U,    /* min_strength */
-    65534U,  /* max_strength */
+    0.20f,  /* min_range_m */
+    8.00f,  /* max_range_m */
+    100U,   /* min_strength */
+    65534U, /* max_strength */
 
     0.2035f,    /* mount_x_m */
     -0.0054f,   /* mount_y_m */
@@ -76,16 +76,16 @@ const LunaSettings ROBOT_LUNA_SETTINGS = {
     0.03f,      /* floor_margin_m */
     0.15f,      /* default_body_height_m */
 
-    1.65f,                 /* home_v - TODO: replace with bench-calibrated value */
-    1500.0f,               /* home_pwm_us */
-    1000.0f,               /* us_per_v - TODO: replace with bench-calibrated value */
-    1.57f,                 /* rad_per_v - TODO: replace with bench-calibrated value */
-    1.5707963267948966f,   /* arc_rad (PI/2) */
-    1.5f,                  /* sec_per_sweep */
-    0.2617993877991494f,   /* min_arc_rad (PI/12) */
-    3.1415926535897932f,   /* max_arc_rad (PI) */
-    0.3f,                  /* min_sec_per_sweep */
-    10.0f,                 /* max_sec_per_sweep */
+    1.729144f,           /* home_v (bench-calibrated) */
+    1600.000f,           /* home_pwm_us (bench-calibrated) */
+    689.500f,            /* us_per_v (bench-calibrated) */
+    -1.157367f,          /* rad_per_v (bench-calibrated) */
+    1.5707963267948966f, /* arc_rad (PI/2) */
+    1.5f,                /* sec_per_sweep */
+    0.2617993877991494f, /* min_arc_rad (PI/12) */
+    3.1415926535897932f, /* max_arc_rad (PI) */
+    0.3f,                /* min_sec_per_sweep */
+    10.0f,               /* max_sec_per_sweep */
 
     0ULL,      /* delay_us - TODO: replace with bench-calibrated value (max 190000) */
     10000ULL,  /* pot_sample_period_us (100 Hz) */

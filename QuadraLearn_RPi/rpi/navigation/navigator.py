@@ -59,6 +59,7 @@ class NavigationConfig:
     max_turn_rad_s: float = 0.060
     robot_half_width_m: float = 0.135
     front_edge_offset_m: float = 0.21
+    min_front_x_m: float = 0.0
     sensor_timeout_s: float | None = 0.50
     # Goal Approach
     entry_debounce_frames: int | None = 3
@@ -153,7 +154,12 @@ class NavigationConfig:
                 "enable_yaw_compensation must be a bool, "
                 f"got {self.enable_yaw_compensation!r}"
             )
-        for name in ("yaw_kp", "max_yaw_correction_rad_s", "goal_blocked_arrival_m"):
+        for name in (
+            "min_front_x_m",
+            "yaw_kp",
+            "max_yaw_correction_rad_s",
+            "goal_blocked_arrival_m",
+        ):
             raw_val: Any = getattr(self, name)
             if (
                 isinstance(raw_val, bool)
@@ -193,6 +199,11 @@ class AutonomousNavigator:
         self._pivot_prev_yaw: float | None = None
         self._pivot_start_t: float | None = None
         self._straight_hold_yaw: float | None = None
+        self._last_min_front_dist_m: float | None = None
+        self._blocked_in_approach: bool = False
+        self._last_cmd_fwd_m_s: float = 0.0
+        self._last_cmd_turn_rad_s: float = 0.0
+        self._fault_reason: str | None = None
 
     @property
     def state(self) -> NavState:
@@ -248,6 +259,11 @@ class AutonomousNavigator:
         self._pivot_prev_yaw = None
         self._pivot_start_t = None
         self._straight_hold_yaw = None
+        self._last_min_front_dist_m = None
+        self._blocked_in_approach = False
+        self._last_cmd_fwd_m_s = 0.0
+        self._last_cmd_turn_rad_s = 0.0
+        self._fault_reason = None
         self._goal_approach.reset()
         if self._billiard is not None:
             self._billiard.reset()
@@ -278,30 +294,34 @@ class AutonomousNavigator:
     ) -> bool:
         timeout = self._config.sensor_timeout_s
         if timeout is None:
+            self._fault_reason = None
             return True
+        if not isinstance(timestamps, Mapping) or len(timestamps) == 0:
+            self._fault_reason = "missing sensor timestamps"
+            return False
         raw_t_now: Any = t_now
-        if (
-            not isinstance(timestamps, Mapping)
-            or len(timestamps) == 0
-            or not (
-                isinstance(raw_t_now, (int, float))
-                and not isinstance(raw_t_now, bool)
-                and math.isfinite(raw_t_now)
-            )
+        if not (
+            isinstance(raw_t_now, (int, float))
+            and not isinstance(raw_t_now, bool)
+            and math.isfinite(raw_t_now)
         ):
+            self._fault_reason = f"invalid t_now ({raw_t_now!r})"
             return False
 
-        for raw_ts in timestamps.values():
+        for sensor_name, raw_ts in timestamps.items():
             ts: Any = raw_ts
-            if (
-                not (
-                    isinstance(ts, (int, float))
-                    and not isinstance(ts, bool)
-                    and math.isfinite(ts)
-                )
-                or (t_now - ts) > timeout
+            if not (
+                isinstance(ts, (int, float))
+                and not isinstance(ts, bool)
+                and math.isfinite(ts)
             ):
+                self._fault_reason = f"{sensor_name} invalid timestamp ({raw_ts!r})"
                 return False
+            age = float(t_now) - float(ts)
+            if age > timeout:
+                self._fault_reason = f"{sensor_name} stale ({age:.2f}s > {timeout:.2f}s)"
+                return False
+        self._fault_reason = None
         return True
 
     def _update_mission_state(self, goal_status: GoalStatus) -> None:
@@ -377,6 +397,10 @@ class AutonomousNavigator:
             is not None
         )
 
+    def _record_min_front_dist(self, point_cloud: PointCloud) -> None:
+        min_d = self._avoidance._min_frontal_distance(point_cloud)
+        self._last_min_front_dist_m = round(min_d, 4) if math.isfinite(min_d) else None
+
     def _pack_output(
         self, forward_m_s: float, turn_rad_s: float, t_now: float
     ) -> MotionCommand:
@@ -388,6 +412,8 @@ class AutonomousNavigator:
             -self._config.max_turn_rad_s,
             min(self._config.max_turn_rad_s, turn_raw),
         )
+        self._last_cmd_fwd_m_s = fwd
+        self._last_cmd_turn_rad_s = turn
         return MotionCommand(
             forward_m_s=fwd,
             turn_rad_s=turn,
@@ -420,6 +446,7 @@ class AutonomousNavigator:
             return self._pack_output(0.0, 0.0, t_now)
         if math.isfinite(t_now):
             self._last_t_now = float(t_now)
+        self._blocked_in_approach = False
 
         # 3. GoalApproach update and mission state transition
         goal_status = self._goal_approach.update(goal_observation, odom_pose, t_now)
@@ -427,6 +454,7 @@ class AutonomousNavigator:
         self._update_mission_state(goal_status)
 
         if self._state == NavState.GOAL_REACHED:
+            self._record_min_front_dist(point_cloud)
             return self._pack_output(0.0, 0.0, t_now)
         if self._state == NavState.APPROACH:
             self._straight_hold_yaw = None
@@ -448,11 +476,13 @@ class AutonomousNavigator:
             scan_duration = self._config.scan_duration_s
             if self._t_scan_start is None:
                 self._t_scan_start = float(t_now)
+                self._record_min_front_dist(point_cloud)
                 return self._pack_output(0.0, 0.0, t_now)
             if (
                 scan_duration is not None
                 and (t_now - self._t_scan_start) < scan_duration
             ):
+                self._record_min_front_dist(point_cloud)
                 return self._pack_output(0.0, 0.0, t_now)
             if not self._config.odometry_shifting:
                 eval_cloud = PointCloud(
@@ -467,6 +497,7 @@ class AutonomousNavigator:
             self._motion_phase = _MotionPhase.DRIVING
 
         # 5. PIVOTING
+        self._record_min_front_dist(eval_cloud)
         target_yaw = self._compute_target_yaw(odom_pose, goal_status)
         if self._motion_phase == _MotionPhase.PIVOTING:
             self._straight_hold_yaw = None
@@ -526,6 +557,9 @@ class AutonomousNavigator:
             if goal_status.distance_m <= self._config.goal_blocked_arrival_m:
                 self._goal_approach.mark_reached()
                 self._state = NavState.GOAL_REACHED
+                self._blocked_in_approach = False
+            else:
+                self._blocked_in_approach = True
             return self._pack_output(0.0, 0.0, t_now)
 
         latched_hint = self._latched_turn_sign if after_post_turn_scan else None
@@ -545,21 +579,45 @@ class AutonomousNavigator:
         )
 
     def get_debug_state(self) -> dict[str, Any]:
-        scan_remaining = 0.0
+        state = self._state
+        motion_phase = self._motion_phase
         scan_duration = self._config.scan_duration_s
+        t_scan_start = self._t_scan_start
+        last_t_now = self._last_t_now
+        min_front = self._last_min_front_dist_m
+        blocked = self._blocked_in_approach
+        cmd_fwd = self._last_cmd_fwd_m_s
+        cmd_turn = self._last_cmd_turn_rad_s
+        fault_reason = self._fault_reason
+        r_hard = float(self._config.front_edge_offset_m + self._config.hard_stop_m)
+
+        scan_remaining = 0.0
         if (
-            self._state in (NavState.SEARCH, NavState.APPROACH)
-            and self._motion_phase == _MotionPhase.SCANNING
+            state in (NavState.SEARCH, NavState.APPROACH)
+            and motion_phase == _MotionPhase.SCANNING
             and scan_duration is not None
-            and self._t_scan_start is not None
-            and self._last_t_now is not None
+            and t_scan_start is not None
+            and last_t_now is not None
         ):
-            scan_remaining = max(
-                0.0,
-                scan_duration - (self._last_t_now - self._t_scan_start),
-            )
-        return {
-            "state": self._state.value,
-            "motion_phase": self._motion_phase.value,
-            "scan_time_remaining_s": scan_remaining,
+            raw_rem = scan_duration - (last_t_now - t_scan_start)
+            scan_remaining = max(0.0, raw_rem) if math.isfinite(raw_rem) else 0.0
+
+        dbg: dict[str, Any] = {
+            "state": state.value,
+            "motion_phase": motion_phase.value,
+            "scan_time_remaining_s": round(scan_remaining, 4),
+            "min_front_dist_m": (
+                round(min_front, 4)
+                if (min_front is not None and math.isfinite(min_front))
+                else None
+            ),
+            "r_hard_m": round(r_hard, 4) if math.isfinite(r_hard) else None,
+            "blocked_in_approach": bool(blocked),
+            "last_cmd_fwd_m_s": round(cmd_fwd, 5) if math.isfinite(cmd_fwd) else 0.0,
+            "last_cmd_turn_rad_s": (
+                round(cmd_turn, 5) if math.isfinite(cmd_turn) else 0.0
+            ),
+            "fault_reason": fault_reason,
         }
+        dbg.update(self._goal_approach.get_debug_state())
+        return dbg

@@ -20,9 +20,9 @@ const InstalledJointEndpoints ROBOT_INSTALLED_ENDPOINTS[LEG_COUNT][JOINT_COUNT] 
     },
     {
         // RL
-        {"S07", {1, 1.90425}, {1, 0.483125}},  // Hip roll
-        {"S08", {1, 2.520375}, {1, 0.325875}}, // Hip pitch
-        {"S09", {1, 0.2485}, {1, 2.25375}},    // Knee pitch
+        {"S07", {1, 2.15925}, {1, 0.64125}}, // Hip roll
+        {"S08", {1, 2.51175}, {1, 0.40975}}, // Hip pitch
+        {"S09", {1, 0.2345}, {1, 2.243625}}, // Knee pitch
     },
     {
         // RR

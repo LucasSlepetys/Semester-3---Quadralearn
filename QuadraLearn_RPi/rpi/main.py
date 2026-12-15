@@ -15,7 +15,13 @@ from typing import Any
 
 try:
     from rpi.config import RobotConfig
-    from rpi.contracts import SystemEvent, SystemState, SystemStatus, TaskRequest
+    from rpi.contracts import (
+        PointTag,
+        SystemEvent,
+        SystemState,
+        SystemStatus,
+        TaskRequest,
+    )
     from rpi.coordinator import (
         AutonomousSearchTask,
         BaseTask,
@@ -33,6 +39,7 @@ try:
 except ImportError:
     from config import RobotConfig  # pyright: ignore[reportMissingImports]
     from contracts import (
+        PointTag,
         SystemEvent,
         SystemState,
         SystemStatus,
@@ -327,7 +334,7 @@ def run(
         else None
     )
     cam = CameraInterface(
-        target_hz=use_hz, imu_provider=esp32.get_tilt_rad if esp32 else None
+        config=b.camera, imu_provider=esp32.get_tilt_rad if esp32 else None
     )
 
     tasks: dict[SystemState, BaseTask] = {
@@ -382,6 +389,15 @@ def run(
             (esp32.get_odom() if esp32 else None),
             nav_box[0],
         )
+        try:
+            nav_dbg: dict[str, Any] = dict(navigator.get_debug_state())
+            cloud = memory.get_active_points()
+            tags = cloud.tags
+            nav_dbg["obs_count"] = int((tags == PointTag.OBSTACLE).sum())
+            nav_dbg["bnd_count"] = int((tags == PointTag.BOUNDARY).sum())
+        except Exception:
+            _LOGGER.warning("Failed to collect nav_debug", exc_info=True)
+            nav_dbg = {}
         return {
             "state": st.state.value,
             "event": st.event.value,
@@ -415,6 +431,7 @@ def run(
                 "enable_luna": use_luna,
                 "dry_run": use_dry,
             },
+            "nav_debug": nav_dbg,
         }
 
     def _task_reply(st: SystemStatus | None) -> tuple[bool, str, str, dict[str, Any]]:
