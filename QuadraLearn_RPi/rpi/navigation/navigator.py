@@ -182,6 +182,8 @@ class NavigationConfig:
 
 class AutonomousNavigator:
     def __init__(self, config: NavigationConfig | None = None) -> None:
+        self._phase2 = None
+        self._trot_full_forward_m_s: float | None = None
         self._config: NavigationConfig = (
             config if config is not None else NavigationConfig()
         )
@@ -222,14 +224,19 @@ class AutonomousNavigator:
     def state(self) -> NavState:
         return self._state
 
-    def set_speed_limits(self, forward: float, turn: float) -> None:
+    def set_speed_limits(self, forward: float, turn: float, *,
+                         trot_full_forward_m_s: float | None = None) -> None:
         if self._state != NavState.INACTIVE:
             raise RuntimeError("Stop the task before selecting a gait")
         self._config.max_forward_m_s = forward
         self._config.max_turn_rad_s = turn
+        self._trot_full_forward_m_s = trot_full_forward_m_s
 
     def rescan(self) -> None:
         """After a sensor interruption, discard the unverified pivot and scan again."""
+        if self._phase2 is not None:
+            self._phase2.rescan()
+            return
         if self._state in (NavState.SEARCH, NavState.APPROACH):
             self._motion_phase = _MotionPhase.SCANNING
             self._t_scan_start = None
@@ -278,6 +285,7 @@ class AutonomousNavigator:
         self.reset()
 
     def reset(self) -> None:
+        self._phase2 = None
         self._state = NavState.INACTIVE
         self._motion_phase = _MotionPhase.DRIVING
         self._latched_turn_sign = None
@@ -483,6 +491,24 @@ class AutonomousNavigator:
             return self._pack_output(0.0, 0.0, t_now)
         if math.isfinite(t_now):
             self._last_t_now = float(t_now)
+        if self._config.avoidance_phase == 2:
+            try:
+                if self._phase2 is None:
+                    # Phase 1 remains available even if a Phase 2 file is missing.
+                    from .phase2 import Phase2Planner
+                    self._phase2 = Phase2Planner(
+                        self._config, trot_full_forward_m_s=self._trot_full_forward_m_s
+                    )
+                v, w = self._phase2.step(point_cloud, odom_pose, goal_observation, t_now)
+                self._state = self._phase2.mode
+                if self._state == NavState.FAULT_STOP:
+                    self._fault_reason = self._phase2.reason
+                return self._pack_output(v, w, t_now)
+            except Exception as exc:
+                self._state = NavState.FAULT_STOP
+                self._fault_reason = f"Phase 2 {type(exc).__name__} {exc}"
+                self._phase2 = None
+                return self._pack_output(0.0, 0.0, t_now)
         self._blocked_in_approach = False
 
         # 3. GoalApproach update and mission state transition
@@ -685,6 +711,14 @@ class AutonomousNavigator:
             0.0, plan.turn_sign * self._config.max_turn_rad_s, t_now
         )
 
+    @property
+    def arena_enabled(self) -> bool:
+        return self._config.avoidance_phase == 2
+
+    @property
+    def arena(self) -> dict | None:
+        return self._phase2.arena if self._phase2 is not None else None
+
     def get_debug_state(self) -> dict[str, Any]:
         state = self._state
         motion_phase = self._motion_phase
@@ -729,4 +763,7 @@ class AutonomousNavigator:
             "fault_reason": fault_reason,
         }
         dbg.update(self._goal_approach.get_debug_state())
+        planner = self._phase2
+        if planner is not None and hasattr(planner, "fp"):
+            dbg.update(planner.report())
         return dbg

@@ -12,6 +12,7 @@ try:
         MotionCommand,
         NavState,
         PointCloud,
+        PointTag,
         TelemetryPacket,
     )
 except ImportError:
@@ -20,6 +21,7 @@ except ImportError:
         MotionCommand,
         NavState,
         PointCloud,
+        PointTag,
         TelemetryPacket,
     )
 
@@ -103,6 +105,30 @@ class PCWifiReceiver:
                 pass
 
     @staticmethod
+    def _arena(data):
+        """Ignore an invalid optional overlay without dropping the sensor frame."""
+        if not isinstance(data, dict):
+            return None
+        shape = data.get("shape")
+        if (not isinstance(shape, list) or len(shape) != 2 or
+                any(type(n) is not int or not 1 <= n <= 48 for n in shape)):
+            return None
+        cells, target = data.get("cells"), data.get("target")
+        if (not isinstance(cells, str) or len(cells) != shape[0]*shape[1]
+                or set(cells)-set("012") or (target is not None and
+                (type(target) is not int or not 0 <= target < len(cells)))):
+            return None
+        for key, length in (("size", 2), ("pose", 3), ("box", 3)):
+            values = data.get(key)
+            if (not isinstance(values, list) or len(values) != length or
+                    any(type(v) not in (int, float) or not -100 < v < 100
+                        or (key != "pose" and v < 0) for v in values)):
+                return None
+        if min(data["size"]) <= 0:
+            return None
+        return data
+
+    @staticmethod
     def _decode_packet(raw: bytes) -> TelemetryPacket | None:
         """Decode and validate a UTF-8 JSON datagram into a TelemetryPacket."""
         try:
@@ -120,8 +146,18 @@ class PCWifiReceiver:
             if not isinstance(raw_xy, list) or not isinstance(raw_tags, list):
                 return None
 
+            lines = pc_raw.get("lidar_lines")
+            if lines is not None:
+                if not isinstance(lines, list) or len(lines) > len(raw_xy):
+                    return None
+                for pair in lines:
+                    if (not isinstance(pair, list) or len(pair) != 2 or pair[0] == pair[1]
+                            or any(type(i) is not int or not 0 <= i < len(raw_tags)
+                                   or raw_tags[i] != PointTag.OBSTACLE for i in pair)):
+                        return None
+                lines = tuple((a, b) for a, b in lines)
             if len(raw_xy) == 0 and len(raw_tags) == 0:
-                point_cloud = PointCloud.empty(raw_ts)
+                point_cloud = PointCloud(np.empty((0, 4)), raw_ts, lines)
             else:
                 xy = np.asarray(raw_xy, dtype=np.float64)
                 tags = np.asarray(raw_tags, dtype=np.float64)
@@ -139,7 +175,7 @@ class PCWifiReceiver:
                 if ages.shape != (len(xy),) or not np.isfinite(ages).all() or np.any(ages < 0):
                     return None
                 pts[:, 3] = float(raw_ts) - ages * 1.e-3
-                point_cloud = PointCloud(points=pts, timestamp=raw_ts)
+                point_cloud = PointCloud(points=pts, timestamp=raw_ts, lidar_lines=lines)
 
             # 2. MotionCommand (optional)
             cmd_raw = payload.get("motion_command")
@@ -175,6 +211,7 @@ class PCWifiReceiver:
             return TelemetryPacket(
                 remembered_goal=GoalObservation(**old) if isinstance(old, dict) else None,
                 phase=phase,
+                arena=PCWifiReceiver._arena(payload.get("arena")),
                 point_cloud=point_cloud,
                 motion_command=motion_command,
                 nav_state=nav_state,

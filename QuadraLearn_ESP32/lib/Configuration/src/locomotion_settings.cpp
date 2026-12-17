@@ -48,7 +48,7 @@ static const TrotSettings TROT = {
     0.015,                 // maximum projected CoM offset from diagonal [m], heuristic
     12.0 * TROT_RAD_PER_DEG,     // abort above this roll/pitch error [rad]
     24.0 * TROT_RAD_PER_DEG,     // persistent feedback error threshold [rad]
-    300000, 45000000,      // feedback timeout, maximum continuous trot [us]
+    300000, 450000000,      // feedback timeout, maximum continuous trot [us]
     25                     // initial teleop percentage. Full speed is explicit.
 };
 

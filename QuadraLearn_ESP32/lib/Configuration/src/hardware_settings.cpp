@@ -61,7 +61,7 @@ const LunaSettings ROBOT_LUNA_SETTINGS = {
     0,       /* servo_ledc_timer (LEDC_TIMER_0) */
     10,      /* servo_pot_gpio (ADC1_CH9 pan-servo pot) */
 
-    0.20f,  /* min_range_m */
+    0.05f,  /* min_range_m */
     8.00f,  /* max_range_m */
     100U,   /* min_strength */
     65534U, /* max_strength */
@@ -80,8 +80,8 @@ const LunaSettings ROBOT_LUNA_SETTINGS = {
     1600.000f,           /* home_pwm_us (bench-calibrated) */
     689.500f,            /* us_per_v (bench-calibrated) */
     -1.157367f,          /* rad_per_v (bench-calibrated) */
-    1.5707963267948966f, /* arc_rad (PI/2) */
-    1.5f,                /* sec_per_sweep */
+    3.1415926535897932f, /* arc_rad (PI total, +/-90 deg requested, PWM limits unchanged) */
+    2.0f,                /* sec_per_sweep (one direction, 4 s round trip) */
     0.2617993877991494f, /* min_arc_rad (PI/12) */
     3.1415926535897932f, /* max_arc_rad (PI) */
     0.3f,                /* min_sec_per_sweep */

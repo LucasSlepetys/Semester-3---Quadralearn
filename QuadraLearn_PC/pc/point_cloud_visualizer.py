@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import matplotlib.pyplot as plt
-from matplotlib.patches import Rectangle
+from matplotlib.collections import LineCollection, PolyCollection
+from matplotlib.patches import Circle, Patch, Rectangle
 import numpy as np
 
 try:
@@ -30,8 +31,12 @@ except ImportError:
 __all__ = ["PointCloudVisualizer", "VisualizerConfig"]
 
 ROBOT_COLOR: str = "black"
-ROBOT_MARKER_SIZE: int = 8
-ARROW_LENGTH_M: float = 0.12
+# Standing dimensions in metres from rpi/config.py and ESP32 robot_geometry.cpp.
+CHASSIS_HALF_WIDTH_M = 0.066
+CHASSIS_HALF_LENGTH_M = 0.1515
+FOOTPRINT_HALF_WIDTH_M = 0.135
+FOOT_RADIUS_M = 0.0195
+FRONT_EDGE_M = 0.210
 GRID_ALPHA: float = 0.3
 
 
@@ -99,6 +104,7 @@ class PointCloudVisualizer:
         self._robot_arrow: Any = None
         self._hard_stop_patch: Any = None
         self._obstacle_artist: Any = None
+        self._line_artist: Any = None
         self._boundary_artist: Any = None
         self._goal_artist: Any = None
         self._nav_text: Any = None
@@ -117,6 +123,13 @@ class PointCloudVisualizer:
 
         self._setup_axes()
         self._draw_robot()
+        self._arena = PolyCollection([], edgecolors="#ffffff", linewidths=.6, zorder=.35)
+        self._ax.add_collection(self._arena)
+        self._outline, = self._ax.plot([], [], color="#ba384c", lw=1.6, zorder=1.1)
+        self._arena_visible = False
+        self._line_artist = LineCollection([], linewidths=2.2, zorder=3,
+                                           colors="#087d85", label="_hidden")
+        self._ax.add_collection(self._line_artist)
 
         self._obstacle_artist = self._ax.scatter(
             [],
@@ -191,7 +204,7 @@ class PointCloudVisualizer:
         self._fig.canvas.mpl_connect("close_event", self._on_close)
         self._refresh()
 
-    def update_graph(self, packet: TelemetryPacket | None) -> None:
+    def update_graph(self, packet: TelemetryPacket | None, *, teleop_text: str = "") -> None:
         """Render a verified TelemetryPacket (or flush GUI events if None)."""
         if not self.is_open():
             return
@@ -214,6 +227,21 @@ class PointCloudVisualizer:
         self._obstacle_artist.set_offsets(self._to_screen(obs_xy))
         self._boundary_artist.set_offsets(self._to_screen(bnd_xy))
         ages = packet.point_cloud.timestamp - packet.point_cloud.points[:, 3]
+        # Draw exactly the Pi's segments. Never fit, merge or retain previous lines.
+        lines = packet.point_cloud.lidar_lines
+        label = "LiDAR fit" if lines is not None else "_hidden"
+        show = packet.arena is not None
+        if self._line_artist.get_label() != label or self._arena_visible != show:
+            self._line_artist.set_label(label)
+            self._arena_visible = show
+            self._legend()
+        self._draw_arena(packet.arena)
+        if lines:
+            indices = np.asarray(lines, dtype=int)
+            self._line_artist.set_segments(self._to_screen(xy)[indices])
+            self._line_artist.set_alpha(np.where(ages[indices].min(axis=1) <= 0.5, 1.0, 0.45))
+        else:
+            self._line_artist.set_segments([])
         for tag, artist, color in ((PointTag.OBSTACLE, self._obstacle_artist, self.config.obstacle_color),
                                    (PointTag.BOUNDARY, self._boundary_artist, self.config.boundary_color)):
             age = ages[tags == tag]
@@ -225,15 +253,55 @@ class PointCloudVisualizer:
         goal = packet.goal if live else packet.remembered_goal
         self._goal_artist.set_alpha(1.0 if live else 0.45)
         self._update_goal_artist(goal)
-        self._nav_text.set_text(
-            self._format_nav_text(packet.nav_state, packet.motion_command)
-        )
+        nav_text = self._format_nav_text(packet.nav_state, packet.motion_command)
+        self._nav_text.set_text(nav_text + ("\n\n" + teleop_text if teleop_text else ""))
         self._goal_text.set_text(
             self._format_goal_text(goal).replace("Goal detected: True", "Last seen") if not live
             else self._format_goal_text(goal)
         )
         self._points_text.set_text(self._format_points_text(len(obs_xy), len(bnd_xy)))
         self._refresh()
+
+    # Each incoming snapshot replaces this layer. No visit memory on the PC.
+    _palette = ("#dfe5ef", "#a9e3ce", "#9689b0", "#ffba45")
+
+    def _legend(self):
+        handles, labels = self._ax.get_legend_handles_labels()
+        if self._arena_visible:
+            handles = [Patch(color=color) for color in self._palette] + handles
+            labels = ["Unexplored", "Explored (est.)", "LiDAR cell", "Current target"] + labels
+        self._ax.legend(handles, labels, loc="lower right", fontsize="small",
+                        title="Faded points are remembered", title_fontsize="small")
+
+    def _draw_arena(self, data):
+        if data is None:
+            self._arena.set_verts([])
+            self._outline.set_data([], [])
+            if self._hard_stop_patch is not None:
+                c = self.config
+                w, low = c.hard_stop_half_width_m, c.hard_stop_min_x_m
+                self._hard_stop_patch.set_bounds(-w, low, 2*w, c.hard_stop_range_m-low)
+            return
+        x, y, yaw = data["pose"]
+        half = np.array(data["size"])/2
+        shape = data["shape"]
+        delta = 2*half / shape
+        corners = np.array([[0,0],[1,0],[1,1],[0,1]])
+        cells = np.indices(shape).reshape(2, -1).T
+        vertices = (cells[:, None, :] + corners)*delta-half
+        def screen(points):
+            dx, dy = points[..., 0]-x, points[..., 1]-y
+            c, s = math.cos(yaw), math.sin(yaw)
+            return np.stack((s*dx-c*dy, c*dx+s*dy), axis=-1)
+        self._arena.set_verts(screen(vertices))
+        states = np.frombuffer(data["cells"].encode("ascii"), dtype=np.uint8)-48
+        if data["target"] is not None:
+            states[data["target"]] = 3
+        self._arena.set_facecolors(np.asarray(self._palette)[states])
+        self._outline.set_data(*screen((2*corners[[0,1,2,3,0]]-1)*half).T)
+        if self._hard_stop_patch is not None:
+            w, low, high = data["box"]
+            self._hard_stop_patch.set_bounds(-w, low, 2*w, high-low)
 
     def pump_events(self) -> None:
         """Keep the GUI responsive when no new packet arrived."""
@@ -262,6 +330,7 @@ class PointCloudVisualizer:
         self._robot_arrow = None
         self._hard_stop_patch = None
         self._obstacle_artist = None
+        self._line_artist = None
         self._boundary_artist = None
         self._goal_artist = None
         self._nav_text = None
@@ -302,22 +371,21 @@ class PointCloudVisualizer:
                     label="Hard-stop box",
                 )
             )
-        (self._robot_artist,) = self._ax.plot(
-            0.0,
-            0.0,
-            marker="s",
-            markersize=ROBOT_MARKER_SIZE,
-            color=ROBOT_COLOR,
-            linestyle="none",
-            zorder=2,
-            label="Robot",
+        # Draw in map coordinates so the footprint scales with the axes.
+        w, h = CHASSIS_HALF_WIDTH_M, CHASSIS_HALF_LENGTH_M
+        style = dict(facecolor=ROBOT_COLOR, edgecolor="none", zorder=2)
+        self._robot_artist = self._ax.add_patch(
+            Rectangle((-w, -h), 2*w, 2*h, label="Robot", **style)
         )
-        self._robot_arrow = self._ax.annotate(
-            "",
-            xy=(0.0, ARROW_LENGTH_M),
-            xytext=(0.0, 0.0),
-            zorder=3,
-            arrowprops={"arrowstyle": "-|>", "color": ROBOT_COLOR, "linewidth": 2},
+        self._ax.add_patch(Rectangle((-0.02, h), 0.04, FRONT_EDGE_M-h, **style))
+        foot_x = FOOTPRINT_HALF_WIDTH_M - FOOT_RADIUS_M
+        for y in (0.1115, -0.1075):  # Nominal front and rear foot centres.
+            self._ax.add_patch(Rectangle((-foot_x, y-0.012), 2*foot_x, 0.024, **style))
+            for x in (-foot_x, foot_x):
+                self._ax.add_patch(Circle((x, y), FOOT_RADIUS_M, **style))
+        self._robot_arrow = self._ax.arrow(
+            0.0, 0.0, 0.0, 0.12, width=0.018, head_width=0.073,
+            head_length=0.05, length_includes_head=True, color="white", lw=0, zorder=3,
         )
 
     @staticmethod

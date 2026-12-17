@@ -77,6 +77,8 @@ class ObstacleMemory:
         self.remembered_goal: GoalObservation | None = None
         self._last_camera_t: float | None = None
         self._snapshot = PointCloud.empty(0.0)
+        self._phase2_lidar = None
+        self._lines = None
 
     def update(
         self,
@@ -85,6 +87,9 @@ class ObstacleMemory:
         lidar_points: PointCloud | None = None,
         camera_points: PointCloud | None = None,
         goal: GoalObservation | None = None,
+        *,
+        phase2: bool = False,
+        luna_pan: tuple[float, float, bool] | None = None,
     ) -> PointCloud:
         """Run one memory update and return the new PointCloud snapshot.
 
@@ -99,6 +104,15 @@ class ObstacleMemory:
         """
         t_now = float(t_now)
 
+        if phase2 and self._phase2_lidar is None:
+            from .phase2_lidar import Phase2Lidar
+            self._phase2_lidar = Phase2Lidar(self.config)
+        elif not phase2 and self._phase2_lidar is not None:
+            self._phase2_lidar = None
+            self._lines = None
+            self._obs_xy = np.empty((0, 2), dtype=np.float64)
+            self._obs_t = np.empty(0, dtype=np.float64)
+
         if self.config.odometry_shifting:
             self._apply_odometry(odom_pose)
         if goal is not None and goal.detected and (
@@ -106,11 +120,19 @@ class ObstacleMemory:
         ):
             self.remembered_goal = goal
         ttl = self.config.t_decay_s if self.config.odometry_shifting else 0.6
+        if self._phase2_lidar is not None:
+            ttl = self._phase2_lidar.p.goal_memory_s
         if self.remembered_goal and t_now - self.remembered_goal.timestamp > ttl:
             self.remembered_goal = None
         self._expire_points(t_now)
 
-        if lidar_points is not None and len(lidar_points) > 0:
+        if self._phase2_lidar is not None:
+            # Replace the entire obstacle layer so retracted evidence disappears
+            # on this tick. Never feed projected points through the raw cache.
+            self._obs_xy, self._obs_t, self._lines = self._phase2_lidar.update(
+                t_now, lidar_points, luna_pan
+            )
+        elif lidar_points is not None and len(lidar_points) > 0:
             self._obs_xy, self._obs_t = self._ingest(
                 self._obs_xy,
                 self._obs_t,
@@ -165,11 +187,17 @@ class ObstacleMemory:
             return
 
         dx, dy, dtheta = self._compute_planar_delta(prev_pose, odom_pose)
+        if self._phase2_lidar is not None:
+            scale = self._phase2_lidar.p.odom_scale
+            dx, dy = dx * scale, dy * scale
         g = self.remembered_goal
         if g is not None and g.x is not None and g.y is not None:
             xy = self._transform_points_inverse(np.array([[g.x, g.y]]), dx, dy, dtheta)
             self.remembered_goal = replace(g, x=float(xy[0, 0]), y=float(xy[0, 1]))
-        self._obs_xy = self._transform_points_inverse(self._obs_xy, dx, dy, dtheta)
+        if self._phase2_lidar is not None:
+            self._phase2_lidar.shift(dx, dy, dtheta)
+        else:
+            self._obs_xy = self._transform_points_inverse(self._obs_xy, dx, dy, dtheta)
         self._bnd_xy = self._transform_points_inverse(self._bnd_xy, dx, dy, dtheta)
 
     @staticmethod
@@ -213,17 +241,21 @@ class ObstacleMemory:
     def _expire_points(self, t_now: float) -> None:
         """Drop stored points that are too old or beyond memory_max_range_m.
 
-        With odometry_shifting both buffers age out after t_decay_s. Without it,
+        In Phase 1 with odometry both buffers expire after t_decay_s. Without it,
         obstacles age out after lidar_sweep_s and boundaries are left untouched
         (they are only replaced by the next camera frame).
         """
         cfg = self.config
-        obs_max_age = cfg.t_decay_s if cfg.odometry_shifting else cfg.lidar_sweep_s
-        obs_keep = ((t_now - self._obs_t) <= obs_max_age) & self._in_range(self._obs_xy)
-        self._obs_xy, self._obs_t = self._obs_xy[obs_keep], self._obs_t[obs_keep]
+        if self._phase2_lidar is None:
+            obs_max_age = cfg.t_decay_s if cfg.odometry_shifting else cfg.lidar_sweep_s
+            obs_keep = ((t_now - self._obs_t) <= obs_max_age) & self._in_range(self._obs_xy)
+            self._obs_xy, self._obs_t = self._obs_xy[obs_keep], self._obs_t[obs_keep]
 
         if cfg.odometry_shifting:
-            bnd_keep = ((t_now - self._bnd_t) <= cfg.t_decay_s) & self._in_range(
+            # Phase 2 keeps the rectangle for the whole run. Old camera dots
+            # drift with the feet and must not paint duplicate walls on screen.
+            tape_age = 2.0 if self._phase2_lidar is not None else cfg.t_decay_s
+            bnd_keep = ((t_now - self._bnd_t) <= tape_age) & self._in_range(
                 self._bnd_xy
             )
             self._bnd_xy, self._bnd_t = self._bnd_xy[bnd_keep], self._bnd_t[bnd_keep]
@@ -296,7 +328,7 @@ class ObstacleMemory:
         n_obs = len(self._obs_t)
         n_bnd = len(self._bnd_t)
         total = n_obs + n_bnd
-        if total == 0:
+        if total == 0 and self._lines is None:
             return PointCloud.empty(timestamp)
 
         pts = np.empty((total, 4), dtype=np.float64)
@@ -309,4 +341,4 @@ class ObstacleMemory:
             pts[n_obs:, 2] = float(PointTag.BOUNDARY)
             pts[n_obs:, 3] = self._bnd_t
 
-        return PointCloud(points=pts, timestamp=timestamp)
+        return PointCloud(points=pts, timestamp=timestamp, lidar_lines=self._lines)

@@ -25,8 +25,8 @@ except ImportError:
     )
 
 # --- DEFAULT PHYSICAL MOUNT GEOMETRY (SYNCED WITH ESP32 CAD) ---
-DEFAULT_CAM_HEIGHT_M = 0.1932
-DEFAULT_CAM_PITCH_RAD = math.radians(32.0)  # Positive = tilted downward
+DEFAULT_CAM_HEIGHT_M = 0.184
+DEFAULT_CAM_PITCH_RAD = math.radians(30.0)  # Positive = tilted downward
 DEFAULT_CAM_ROLL_RAD = 0.0
 DEFAULT_CAM_X_OFFSET_M = 0.1687  # Forward offset from body center
 DEFAULT_CAM_ROTATED_180 = True  # True when camera module is mounted upside down

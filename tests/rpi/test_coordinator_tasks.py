@@ -493,7 +493,7 @@ class TestPass2ConfigYawAndBlockedApproach(unittest.TestCase):
         self.assertAlmostEqual(cfg.camera.cam_height_m, 0.1932)
         self.assertAlmostEqual(cfg.camera.cam_x_offset_m, 0.1687)
         self.assertAlmostEqual(cfg.camera.min_range_m, 0.18)
-        self.assertAlmostEqual(cfg.memory.t_decay_s, 7.0)
+        self.assertAlmostEqual(cfg.memory.t_decay_s, 120.0)
         self.assertAlmostEqual(cfg.navigation.front_edge_offset_m, 0.21)
         self.assertAlmostEqual(cfg.navigation.min_front_x_m, 0.1515)
         self.assertAlmostEqual(cfg.navigation.sensor_timeout_s or 0.0, 1.0)

@@ -118,6 +118,10 @@ class AutonomousSearchTask(BaseTask):
         self._shared_map = False
 
     @property
+    def arena(self) -> dict | None:
+        return self._navigator.arena
+
+    @property
     def phase(self) -> str:
         return "WAITING FOR SENSORS" if self._waiting_since is not None else self._navigator.get_debug_state()["motion_phase"]
 
@@ -141,6 +145,12 @@ class AutonomousSearchTask(BaseTask):
                 self._waiting_since = sensors.t_now
                 self._navigator.rescan()
             expired = sensors.t_now - self._waiting_since >= self._sensor_grace_s
+            # Missing floor contact or a late frame can recover without a new
+            # start position. Explicit hardware faults still go to the coordinator.
+            if (getattr(self._navigator, "arena_enabled", False) and
+                    sensors.sensor_issue in ("floor odometry", "fresh IMU data",
+                                             "fresh camera frames", "Stale camera frames")):
+                expired = False
             return TaskStepResult(
                 command=MotionCommand(timestamp=sensors.t_now, source="COORDINATOR"),
                 outcome=TaskOutcome.FAULT if expired else TaskOutcome.RUNNING,

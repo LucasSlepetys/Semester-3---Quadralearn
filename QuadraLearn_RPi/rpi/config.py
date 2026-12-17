@@ -204,7 +204,7 @@ def default_navigation_config() -> NavigationConfig:
         t_lost_timeout_s=3.0,  # Timeout to drop lost goal outside blind zone [s]
         cam_blind_trigger_m=0.40,  # Range below which odom propagates blind goal [m]
         # ArUco coordinates are measured from the chassis origin, not the nose.
-        arrival_threshold_m=FRONT_EDGE_OFFSET_M + 0.225,  # Distance to declare GOAL_REACHED [m]
+        arrival_threshold_m=0.1,  # Distance to declare GOAL_REACHED [m]
         goal_blocked_arrival_m=FRONT_EDGE_OFFSET_M + 0.225,  # Max distance to accept blocked GOAL_REACHED [m]
         # Phase 1: Walk-Stop-Turn
         braking_horizon_s=2.3,  # Time budget for scanning, UART and landing

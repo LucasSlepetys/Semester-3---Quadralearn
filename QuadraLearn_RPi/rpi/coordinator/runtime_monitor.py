@@ -83,7 +83,7 @@ class SearchChecks:
     def check(self, now: float, esp: Any, status: dict, camera_age: float,
               camera_error: str | None, odom: OdomPose | None, lidar: Any,
               use_odom: bool, use_luna: bool, previous: MotionCommand | None,
-              *, max_camera_age: float) -> tuple[str, str]:
+              *, max_camera_age: float, phase2: bool = False) -> tuple[str, str]:
         """Return (temporary hold, latched fault). Empty space is a valid LiDAR frame."""
         if self._started is None:
             self.begin(now)
@@ -113,13 +113,15 @@ class SearchChecks:
             return "TF-Luna sweep feedback", ""
         if not self._pan or pan[0] > self._pan[-1][0]:
             self._pan.append((pan[0], pan[1]))
-        while self._pan and self._pan[0][0] < now - 3.6:
+        window = 4.5 if phase2 else 3.6
+        while self._pan and self._pan[0][0] < now - window:
             self._pan.popleft()
-        if now - self._started >= 3.1:
+        if now - self._started >= (4.1 if phase2 else 3.1):
             angles = [angle for _, angle in self._pan]
             if not angles or min(angles) > -0.20 or max(angles) < 0.20:
                 return "TF-Luna pan to cover both sides", ""
-        if previous is None or previous.forward_m_s < 0.03 or not use_odom or odom is None:
+        # Phase 2 responds to weak measured travel with a heading change.
+        if phase2 or previous is None or previous.forward_m_s < 0.03 or not use_odom or odom is None:
             self._progress = None
         elif self._progress is None:
             self._progress = now, odom

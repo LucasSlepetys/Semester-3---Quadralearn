@@ -124,6 +124,7 @@ class SystemCoordinator:
                     goal=sensors.goal_obs,
                     remembered_goal=sensors.remembered_goal,
                     phase=getattr(self._tasks.get(self._state), "phase", None),
+                    arena=getattr(self._tasks.get(self._state), "arena", None),
                 )
             )
 

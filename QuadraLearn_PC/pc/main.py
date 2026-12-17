@@ -135,7 +135,8 @@ def run(
                         packet = None
                     else:
                         last_stamp = ts
-                visualizer.update_graph(packet)
+                teleop_odom = client.teleop_odom if client is not None else None
+                visualizer.update_graph(packet, teleop_text=teleop_odom.text if teleop_odom else "")
         elif client is not None:
             run_operator_repl(
                 client,

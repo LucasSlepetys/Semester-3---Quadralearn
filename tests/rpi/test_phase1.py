@@ -113,7 +113,11 @@ class NavigationTests(unittest.TestCase):
         cloud = mem.update(2, pose(2, math.pi / 2, .14), None, PointCloud.empty(2))
         np.testing.assert_allclose(cloud.xy, [[0, -.5], [0, -.7]], atol=1e-6)
         self.assertAlmostEqual(mem.remembered_goal.y, -.77)
-        self.assertEqual(len(mem.update(20, pose(20), None, PointCloud.empty(20))), 0)
+        # Check both sides of the configured memory duration.
+        expiry = 1. + mem.config.t_decay_s
+        self.assertEqual(len(mem.update(expiry, pose(expiry), None, PointCloud.empty(expiry))), 2)
+        after = expiry + .1
+        self.assertEqual(len(mem.update(after, pose(after), None, PointCloud.empty(after))), 0)
         self.assertIsNone(mem.remembered_goal)
 
 

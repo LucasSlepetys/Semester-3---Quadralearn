@@ -42,7 +42,7 @@ _DEMO = {
     "duration": ("duration_s", "pos"),
     "cycles": ("cycles", "int"),
 }
-_HELP = "Commands: status | prepare | floor | gait crawl | gait trot [1-100] | start | pause (keep Start) | stop/home (land and disarm Start) | disable_pwm | odom_reset | teleop | quit\n  start phase1 (arm and search) | auto [phase1|phase2] [yaw=on|off] | luna start|stop|angle <deg>\n  goal [dist=X] [deg=Y] [time=T] [odom=on|off] [speed=V] [turn=W] | demo r1|r2|r7 [stand=S] [cycles=N] [duration=T]"
+_HELP = "Commands: status | prepare | floor | gait crawl | gait trot [1-100] | start | pause (keep Start) | stop/home (land and disarm Start) | disable_pwm | odom_reset | teleop | quit\n  start phase1 | start phase2 (arm and search) | auto [phase1|phase2] [yaw=on|off] | luna start|stop|angle <deg>\n  goal [dist=X] [deg=Y] [time=T] [odom=on|off] [speed=V] [turn=W] | demo r1|r2|r7 [stand=S] [cycles=N] [duration=T]"
 
 
 def _conv(raw: str, kind: str, name: str) -> Any:
@@ -60,11 +60,38 @@ def _conv(raw: str, kind: str, name: str) -> Any:
     return math.radians(num) if kind == "rad" else num
 
 
+class _TeleopOdometry:
+    """Signed displacement in the axes the robot had when teleop started."""
+
+    def __init__(self, status: dict[str, Any]) -> None:
+        self._origin: tuple[float, float, float] | None = None
+        self.update(status)
+
+    def update(self, status: dict[str, Any]) -> None:
+        pose = status.get("odom") or {}
+        try:
+            x, y, yaw = (float(pose[key]) for key in ("x", "y", "yaw"))
+            if not all(map(math.isfinite, (x, y, yaw))):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, OverflowError):
+            self.text = "Teleop odometry unavailable"
+            return
+        if self._origin is None:
+            self._origin = x, y, yaw
+        x0, y0, yaw0 = self._origin
+        c, s = math.cos(yaw0), math.sin(yaw0)
+        dx_cm = round(100 * (c * (x - x0) + s * (y - y0)), 1) or 0.0
+        dy_cm = round(100 * (c * (y - y0) - s * (x - x0)), 1) or 0.0
+        self.text = (f"From teleop start\nX (forward) {dx_cm:+6.1f} cm\n"
+                     f"Y (left)    {dy_cm:+6.1f} cm")
+
+
 class OperatorClient:
     """Stdlib HTTP JSON client for the RPi CommandServer."""
 
     def __init__(self, rpi_ip: str, cmd_port: int = 5007, *, monitored: bool = False) -> None:
         self.operator_session = str(time.monotonic_ns()) if monitored else None
+        self.teleop_odom: _TeleopOdometry | None = None
         self.rpi_ip, self.cmd_port = rpi_ip.strip(), int(cmd_port)
         self._base = f"http://{self.rpi_ip}:{self.cmd_port}"
 
@@ -82,11 +109,11 @@ class OperatorClient:
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
         tout = (
-            (30.0 if cmd in ("prepare", "home_stop", "stop") else 8.0 if cmd == "start_phase1" else 5.0)
+            (30.0 if cmd in ("prepare", "home_stop", "stop") else 8.0 if cmd in ("start_phase1", "start_phase2") else 5.0)
             if timeout_s is None
             else float(timeout_s)
         )
-        if self.operator_session and cmd in ("get_status", "start_phase1", "start_autonomous"):
+        if self.operator_session and cmd in ("get_status", "start_phase1", "start_phase2", "start_autonomous"):
             params = {**(params or {}), "operator_session": self.operator_session}
         req = urllib.request.Request(
             f"{self._base}/cmd",
@@ -139,7 +166,11 @@ class OperatorMonitor:
 
     def poll(self) -> None:
         need_map = self.telemetry and time.monotonic() - self.last_udp > 0.9
+        # A late reply can only update the session that requested it.
+        teleop = self.client.teleop_odom
         reply = self.client.send("get_status", {"include_map": need_map}, timeout_s=1.5)
+        if teleop is not None:
+            teleop.update(reply.get("status") or {})
         if not reply.get("ok"):
             self._notify(str(reply.get("message", "Pi unavailable")))
             return
@@ -198,8 +229,8 @@ def parse_command(line: str) -> tuple[str, dict[str, Any]] | None:
     if not (parts := line.strip().split()):
         return None
     verb, rest = parts[0].lower(), parts[1:]
-    if verb == "start" and [v.lower() for v in rest] == ["phase1"]:
-        return "start_phase1", {}
+    if verb == "start" and len(rest) == 1 and rest[0].lower() in ("phase1", "phase2"):
+        return "start_" + rest[0].lower(), {}
     if verb in _NO_ARG:
         if rest:
             raise ValueError(f"Usage: {verb}")
@@ -328,6 +359,12 @@ def format_status(status: dict[str, Any]) -> str:
         if nd.get("fault_reason") is not None:
             dbg_line += f" | fault={nd.get('fault_reason')}"
         lines.append(dbg_line)
+        if nd.get("phase2"):
+            lines.append(f"Phase 2 | {nd.get('route') or 'SCANNING'} | explored {nd.get('visited_cells')}/{nd.get('total_cells', '?')} cells "
+                         f"| turn radius {nd.get('turn_radius_m')} m | marker age {nd.get('goal_age_s')} s")
+            if nd.get("pan_deg"):
+                lo, hi = nd["pan_deg"]
+                lines.append(f"Luna sampled sweep {lo:+.1f} to {hi:+.1f} deg ({hi-lo:.1f} deg observed)")
     return "\n".join(lines)
 
 
@@ -349,6 +386,7 @@ def _run_teleop(client: OperatorClient, teleop_port: int) -> None:
         return
     sender = PCTeleopSender(TeleopSenderConfig(rpi_ip=client.rpi_ip, port=teleop_port))
     try:
+        client.teleop_odom = _TeleopOdometry(rep.get("status") or {})
         sender.start()
         input(
             "Teleop active (hold W/A/S/D). Press [Enter] or Ctrl+C to pause and return: "
@@ -357,6 +395,7 @@ def _run_teleop(client: OperatorClient, teleop_port: int) -> None:
         if isinstance(exc, RuntimeError):
             print(f"Teleop error: {exc}")
     finally:
+        client.teleop_odom = None
         sender.stop()
         _report("pause", client.send("pause"))
 

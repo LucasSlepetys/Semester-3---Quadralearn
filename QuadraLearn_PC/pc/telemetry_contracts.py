@@ -64,6 +64,7 @@ class PointCloud:
 
     points: np.ndarray
     timestamp: float = 0.0
+    lidar_lines: tuple[tuple[int, int], ...] | None = None
 
     def __post_init__(self) -> None:
         ts = _to_finite_float(self.timestamp, "timestamp")
@@ -220,3 +221,4 @@ class TelemetryPacket:
     goal: GoalObservation | None = None
     remembered_goal: GoalObservation | None = None
     phase: str | None = None
+    arena: dict | None = None  # Phase 2 coverage snapshot from the Pi

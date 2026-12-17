@@ -90,6 +90,10 @@ class RPiWifiSender:
                 ),
             }
 
+            if packet.arena is not None:
+                payload["arena"] = packet.arena
+            if pc.lidar_lines is not None:
+                payload["point_cloud"]["lidar_lines"] = pc.lidar_lines
             payload_bytes = json.dumps(
                 payload, separators=(",", ":"), allow_nan=False
             ).encode("utf-8")
